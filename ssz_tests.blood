@@ -1,0 +1,919 @@
+/// Canonical SSZ wire serialization, deserialization, container framing,
+/// bitfields, unions, and Ethereum Consensus Spec vector tests ported from
+/// `ssz_rs 0.9.0` and the Ethereum Consensus Specification.
+namespace eth_ssz
+
+// ---------------------------------------------------------------------------
+// 1. Primitives: bool, uint8..uint64, U128, U256, Root
+// ---------------------------------------------------------------------------
+
+test "ssz_bool_encode_decode_and_root" {
+    let buf: [u8; 4] = [0u8; 4]
+    let w: SliceSszWriter = SliceSszWriter.new()
+    w.write_bool(mut buf, false)?
+    w.write_bool(mut buf, true)?
+    assert w.written_len() == 2u64
+    assert buf[0u64] == 0u8 && buf[1u64] == 1u8
+
+    assert !decode_bool([0u8])?
+    assert decode_bool([1u8])?
+
+    let r_false: [u8; 32] = hash_tree_root_bool(false)
+    let r_true: [u8; 32] = hash_tree_root_bool(true)
+    assert std.bytes.eq(r_false, parse_hex_32("0x0000000000000000000000000000000000000000000000000000000000000000")?)
+    assert std.bytes.eq(r_true, parse_hex_32("0x0100000000000000000000000000000000000000000000000000000000000000")?)
+}
+
+test "ssz_bool_invalid_bytes_rejected" {
+    // Upstream `tests/boolean.rs`: 0x02, 0x80, 0xff, empty, trailing
+    assert (try decode_bool([])).is_err()
+    assert (try decode_bool([2u8])).is_err()
+    assert (try decode_bool([0x80u8])).is_err()
+    assert (try decode_bool([0xFFu8])).is_err()
+    assert (try decode_bool([0u8, 0u8])).is_err()
+
+    let r: SszReader = SszReader.new([0x02u8])
+    let err: Result<bool, SszError> = try r.read_bool()
+    assert err == .Err(.InvalidBool { byte: 2u8, at: 0u64 })
+}
+
+test "ssz_uints_u8_u16_u32_u64_vectors" {
+    // Upstream `src/uint.rs` encode/decode vectors
+    let w: SszWriter = SszWriter.new()
+    w.write_u8(2u8)
+    w.write_u16(1337u16)
+    w.write_u32(1337u32)
+    w.write_u64(1337u64)
+
+    let bytes: [u8] = w.view_of()
+    assert bytes.len() == 15u64
+    assert bytes[0u64] == 2u8
+    assert bytes[1u64] == 57u8 && bytes[2u64] == 5u8
+    assert bytes[3u64] == 57u8 && bytes[4u64] == 5u8 && bytes[5u64] == 0u8 && bytes[6u64] == 0u8
+    assert bytes[7u64] == 57u8 && bytes[8u64] == 5u8 && bytes[14u64] == 0u8
+
+    let r: SszReader = SszReader.new(bytes)
+    assert r.read_u8()? == 2u8
+    assert r.read_u16()? == 1337u16
+    assert r.read_u32()? == 1337u32
+    assert r.read_u64()? == 1337u64
+    r.finish()?
+
+    assert decode_u8([0xFFu8])? == std.u8.MAX
+    assert decode_u16([0xFFu8, 0xFFu8])? == std.u16.MAX
+    assert decode_u32([0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8])? == std.u32.MAX
+    assert decode_u64([0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8])? == std.u64.MAX
+
+    // Wrong length rejection
+    assert (try decode_u16([1u8])).is_err()
+    assert (try decode_u16([1u8, 2u8, 3u8])).is_err()
+    assert (try decode_u32([1u8, 2u8, 3u8])).is_err()
+    assert (try decode_u64([1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8])).is_err()
+}
+
+test "ssz_u128_vectors_and_arithmetic" {
+    // Upstream `tests/uints.rs`: uint_128_max & uint_128_random_0
+    let max128: U128 = U128.max_value()
+    assert std.bytes.eq(
+        max128.hash_tree_root(),
+        parse_hex_32("0xffffffffffffffffffffffffffffffff00000000000000000000000000000000")?,
+    )
+
+    // 317658863013703600909281237913711302754 -> 0x62583644e66ec83fc2a6cda723dffaee (LE)
+    let le: [u8; 16] = [
+        0x62u8, 0x58u8, 0x36u8, 0x44u8, 0xe6u8, 0x6eu8, 0xc8u8, 0x3fu8,
+        0xc2u8, 0xa6u8, 0xcdu8, 0xa7u8, 0x23u8, 0xdfu8, 0xfau8, 0xeeu8,
+    ]
+    let v: U128 = decode_u128(le)?
+    assert std.bytes.eq(v.to_le_bytes(), le)
+    assert std.bytes.eq(
+        v.hash_tree_root(),
+        parse_hex_32("0x62583644e66ec83fc2a6cda723dffaee00000000000000000000000000000000")?,
+    )
+
+    // Ordering & checked arithmetic
+    let a: U128 = U128.from_u64(std.u64.MAX)
+    let b: U128 = U128.from_le_limbs(0u64, 1u64)
+    assert a < b
+    assert a.checked_add(U128.one()) == .Some(b)
+    assert b.checked_sub(U128.one()) == .Some(a)
+    assert U128.zero().checked_sub(U128.one()) == .None
+    assert max128.checked_add(U128.one()) == .None
+    assert (try decode_u128([0u8; 15])).is_err()
+    assert (try decode_u128([0u8; 17])).is_err()
+}
+
+test "ssz_u256_vectors_hex_ord_and_arithmetic" {
+    let u_twos: U256 = U256.from_le_bytes([2u8; 32])
+    assert std.bytes.eq(u_twos.hash_tree_root(), [2u8; 32])
+    let u_max: U256 = U256.max_value()
+    assert std.bytes.eq(u_max.to_le_bytes(), [0xFFu8; 32])
+
+    // Hex parsing (short, odd length, 0x prefix, full 64 digits)
+    let h1: U256 = U256.from_hex("0x100")?
+    assert h1 == U256.from_u64(256u64)
+    assert h1.bit(8u64) && !h1.bit(7u64)
+    let h2: U256 = U256.from_hex("0x0000000000000000000000000000000000000000000000000000000000000539")?
+    assert h2 == U256.from_u64(1337u64)
+    assert h2.to_hex() == "0x0000000000000000000000000000000000000000000000000000000000000539"
+
+    // Ord must respect most-significant limb first
+    let small: U256 = U256.from_le_limbs(std.u64.MAX, std.u64.MAX, 0u64, 0u64)
+    let big: U256 = U256.from_le_limbs(0u64, 0u64, 1u64, 0u64)
+    assert small < big
+    assert small.checked_add(U256.one()) == .Some(big)
+    assert big.checked_sub(U256.one()) == .Some(small)
+    assert u_max.checked_add(U256.one()) == .None
+    assert U256.zero().checked_sub(U256.one()) == .None
+    assert (try U256.from_hex("")).is_err()
+    assert (try U256.from_hex("0xzz")).is_err()
+}
+
+test "ssz_root_roundtrip_and_hex" {
+    let z: Root = Root.zero()
+    assert z.is_zero()
+    assert z.to_hex() == "0x0000000000000000000000000000000000000000000000000000000000000000"
+
+    let r: Root = Root.from_hex("0xf5a5fd42d16a20302798ef6ed309979b43003d2320d9f0e8ea9831a92759fb4b")?
+    assert !r.is_zero()
+    assert r.to_hex() == "0xf5a5fd42d16a20302798ef6ed309979b43003d2320d9f0e8ea9831a92759fb4b"
+    assert decode_root(r.to_bytes())? == r
+    assert std.bytes.eq(r.hash_tree_root(), r.to_bytes())
+    assert z.cmp(r) == Ordering.Less
+    assert (try Root.from_hex("0x1234")).is_err()
+    assert (try decode_root([0u8; 31])).is_err()
+}
+
+// ---------------------------------------------------------------------------
+// 2. Bitvector & BitvectorView (Upstream `src/bitvector.rs` & `tests/bitvector.rs`)
+// ---------------------------------------------------------------------------
+
+test "ssz_bitvector_encode_decode_get_set" {
+    let bv4: Bitvector = Bitvector.new(4u64)?
+    assert std.bytes.eq(bv4.to_ssz_bytes().view_of(), [0u8])
+
+    let bv12: Bitvector = Bitvector.new(12u64)?
+    assert bv12.set(3u64, true) == .Some(false)
+    assert bv12.set(4u64, true) == .Some(false)
+    assert bv12.get(4u64) == .Some(true)
+    assert bv12.get(0u64) == .Some(false)
+    assert bv12.get(12u64) == .None
+    assert std.bytes.eq(bv12.to_ssz_bytes().view_of(), [24u8, 0u8])
+
+    // Upstream `decode_bitvector_several`
+    let dec: Bitvector = Bitvector.from_ssz_bytes([24u8, 1u8], 12u64)?
+    let exp: Bitvector = Bitvector.from_bools([
+        false, false, false, true, true, false, false, false, true, false, false, false,
+    ])?
+    assert dec == exp
+}
+
+test "ssz_bitvector_upstream_spec_roots_1_to_31" {
+    // bitvec_1_max
+    assert std.bytes.eq(
+        hash_tree_root_bitvector_bytes([1u8], 1u64)?,
+        parse_hex_32("0x0100000000000000000000000000000000000000000000000000000000000000")?,
+    )
+    // bitvec_2_max
+    assert std.bytes.eq(
+        hash_tree_root_bitvector_bytes([3u8], 2u64)?,
+        parse_hex_32("0x0300000000000000000000000000000000000000000000000000000000000000")?,
+    )
+    // bitvec_4_random = [13]
+    assert std.bytes.eq(
+        hash_tree_root_bitvector_bytes([13u8], 4u64)?,
+        parse_hex_32("0x0d00000000000000000000000000000000000000000000000000000000000000")?,
+    )
+    // bitvec_16_random = [46, 236]
+    assert std.bytes.eq(
+        hash_tree_root_bitvector_bytes([46u8, 236u8], 16u64)?,
+        parse_hex_32("0x2eec000000000000000000000000000000000000000000000000000000000000")?,
+    )
+    // bitvec_31_random = [114, 223, 100, 21]
+    assert std.bytes.eq(
+        hash_tree_root_bitvector_bytes([114u8, 223u8, 100u8, 21u8], 31u64)?,
+        parse_hex_32("0x72df641500000000000000000000000000000000000000000000000000000000")?,
+    )
+}
+
+test "ssz_bitvector_upstream_spec_roots_512_and_513" {
+    // Upstream `test_bitvector_bitvec_512_max`
+    let b512_max: [u8; 64] = [0xFFu8; 64]
+    assert std.bytes.eq(
+        hash_tree_root_bitvector_bytes(b512_max, 512u64)?,
+        parse_hex_32("0x8667e718294e9e0df1d30600ba3eeb201f764aad2dad72748643e4a285e1d1f7")?,
+    )
+    // Upstream `test_bitvector_bitvec_512_zero`
+    let b512_zero: [u8; 64] = [0u8; 64]
+    assert std.bytes.eq(
+        hash_tree_root_bitvector_bytes(b512_zero, 512u64)?,
+        parse_hex_32("0xf5a5fd42d16a20302798ef6ed309979b43003d2320d9f0e8ea9831a92759fb4b")?,
+    )
+    // Upstream `test_bitvector_bitvec_512_random`
+    let b512_rand: [u8; 64] = [
+        80u8, 152u8, 209u8, 178u8, 29u8, 181u8, 106u8, 197u8, 239u8, 143u8, 96u8, 144u8, 164u8, 12u8, 18u8, 211u8,
+        12u8, 52u8, 56u8, 123u8, 68u8, 155u8, 79u8, 101u8, 99u8, 209u8, 248u8, 11u8, 40u8, 23u8, 218u8, 4u8,
+        52u8, 27u8, 132u8, 94u8, 218u8, 129u8, 196u8, 1u8, 104u8, 151u8, 30u8, 209u8, 179u8, 4u8, 107u8, 245u8,
+        244u8, 12u8, 98u8, 101u8, 186u8, 91u8, 77u8, 43u8, 37u8, 167u8, 152u8, 212u8, 26u8, 235u8, 70u8, 222u8,
+    ]
+    assert std.bytes.eq(
+        hash_tree_root_bitvector_bytes(b512_rand, 512u64)?,
+        parse_hex_32("0xfbdb71e991457c4fd956e16be1ae1dc959bceaf00f692fec9431de3f0175655a")?,
+    )
+    // Upstream `test_bitvector_bitvec_513_max`
+    let b513_max: [u8; 65] = [0xFFu8; 65]
+    b513_max[64u64] = 1u8
+    assert std.bytes.eq(
+        hash_tree_root_bitvector_bytes(b513_max, 513u64)?,
+        parse_hex_32("0x222dd9eebc6467de9788eb1c05ce9c2da8ecc89abdd38810925ce061d91236ef")?,
+    )
+    // Upstream `test_bitvector_bitvec_513_zero`
+    let b513_zero: [u8; 65] = [0u8; 65]
+    assert std.bytes.eq(
+        hash_tree_root_bitvector_bytes(b513_zero, 513u64)?,
+        parse_hex_32("0xdb56114e00fdd4c1f85c892bf35ac9a89289aaecb1ebd0a96cde606a748b5d71")?,
+    )
+}
+
+test "ssz_bitvector_invalid_cases" {
+    // Bound 0 illegal
+    assert (try Bitvector.new(0u64)).is_err()
+    assert (try BitvectorView.decode([], 0u64)).is_err()
+    // Non-zero padding bits above N % 8
+    assert (try BitvectorView.decode([2u8], 1u64)).err() == .Some(.NonZeroPaddingBits { byte: 2u8 })
+    assert (try BitvectorView.decode([0x10u8], 4u64)).err() == .Some(.NonZeroPaddingBits { byte: 0x10u8 })
+    assert (try BitvectorView.decode([0xFFu8, 0xFFu8, 0xFFu8, 0x80u8], 31u64)).is_err()
+    // Wrong byte length
+    assert (try BitvectorView.decode([0u8], 16u64)).is_err()
+    assert (try BitvectorView.decode([0u8, 0u8, 0u8], 16u64)).is_err()
+}
+
+// ---------------------------------------------------------------------------
+// 3. Bitlist & BitlistView (Upstream `src/bitlist.rs` & `tests/bitlist.rs`)
+// ---------------------------------------------------------------------------
+
+test "ssz_bitlist_encode_decode_push_pop" {
+    let empty: Bitlist = Bitlist.new(256u64)
+    assert std.bytes.eq(empty.to_ssz_bytes().view_of(), [1u8])
+
+    let bl: Bitlist = Bitlist.new(256u64)
+    bl.push(false)?
+    bl.push(true)?
+    assert std.bytes.eq(bl.to_ssz_bytes().view_of(), [6u8])
+
+    let bl8: Bitlist = Bitlist.from_bools([false, false, false, true, true, false, false, false], 256u64)?
+    assert std.bytes.eq(bl8.to_ssz_bytes().view_of(), [24u8, 1u8])
+    assert Bitlist.from_ssz_bytes([24u8, 1u8], 256u64)? == bl8
+
+    // 9-bit cases from upstream `decode_bitlist`
+    let bl9_f: Bitlist = Bitlist.from_ssz_bytes([24u8, 2u8], 256u64)?
+    assert bl9_f.len() == 9u64 && bl9_f.get(8u64) == .Some(false)
+    let bl9_t: Bitlist = Bitlist.from_ssz_bytes([24u8, 3u8], 256u64)?
+    assert bl9_t.len() == 9u64 && bl9_t.get(8u64) == .Some(true)
+    assert bl9_t.pop() == .Some(true)
+    assert bl9_t == bl8
+}
+
+test "ssz_bitlist_upstream_spec_roots_bitlist_1_and_16" {
+    // Upstream `tests/bitlist.rs`: bitlist_1
+    assert std.bytes.eq(
+        hash_tree_root_bitlist_bytes([1u8], 1u64)?,
+        parse_hex_32("0xf5a5fd42d16a20302798ef6ed309979b43003d2320d9f0e8ea9831a92759fb4b")?,
+    )
+    assert std.bytes.eq(
+        hash_tree_root_bitlist_bytes([2u8], 1u64)?,
+        parse_hex_32("0xcb592844121d926f1ca3ad4e1d6fb9d8e260ed6e3216361f7732e975a0e8bbf6")?,
+    )
+    assert std.bytes.eq(
+        hash_tree_root_bitlist_bytes([3u8], 1u64)?,
+        parse_hex_32("0x56d8a66fbae0300efba7ec2c531973aaae22e7a2ed6ded081b5b32d07a32780a")?,
+    )
+
+    // Upstream `tests/bitlist.rs`: bitlist_16
+    assert std.bytes.eq(
+        hash_tree_root_bitlist_bytes([160u8, 92u8, 1u8], 16u64)?,
+        parse_hex_32("0x6232812aa34ca3e9ce77374f8915f059832b1671edbbe38e8816196b2be450d5")?,
+    )
+    assert std.bytes.eq(
+        hash_tree_root_bitlist_bytes([255u8, 255u8, 1u8], 16u64)?,
+        parse_hex_32("0xdc8212e2404720c98554dfddc81733f88cbbe307a1d4ca5eae4b88e55e382392")?,
+    )
+    assert std.bytes.eq(
+        hash_tree_root_bitlist_bytes([180u8, 3u8], 16u64)?,
+        parse_hex_32("0xeec57ef94d128f67c545a95b84f97501237ed672f583769110409b2df50bce84")?,
+    )
+    assert std.bytes.eq(
+        hash_tree_root_bitlist_bytes([0u8, 0u8, 1u8], 16u64)?,
+        parse_hex_32("0xa44a029e04493b8d2fe7893391c2b3ceefec1603c585aad6203f2d14e07bfead")?,
+    )
+    assert std.bytes.eq(
+        hash_tree_root_bitlist_bytes([4u8], 16u64)?,
+        parse_hex_32("0x1205f4789155711e2542dba1a64d226626fe3eb43baa854752d0b59077e010fc")?,
+    )
+}
+
+test "ssz_bitlist_exact_256_bit_chunk_boundary" {
+    // Critical edge case: Bitlist<256> with exactly 256 bits -> 33 wire bytes (last byte == 0x01),
+    // must pack into EXACTLY 1 chunk (not 2!), matching chunk_limit = 1.
+    let wire: [u8; 33] = [0xAAu8; 33]
+    wire[32u64] = 1u8
+    let v: BitlistView = BitlistView.decode(wire, 256u64)?
+    assert v.len() == 256u64
+    let r_view: [u8; 32] = v.hash_tree_root()?
+
+    let owned: Bitlist = Bitlist.from_ssz_bytes(wire, 256u64)?
+    assert owned.len() == 256u64
+    assert std.bytes.eq(owned.to_ssz_bytes().view_of(), wire)
+    assert std.bytes.eq(owned.hash_tree_root()?, r_view)
+    assert std.bytes.eq(r_view, mix_in_length([0xAAu8; 32], 256u64))
+}
+
+test "ssz_bitlist_invalid_cases" {
+    // Empty -> MissingSentinelBit
+    assert (try BitlistView.decode([], 16u64)).err() == .Some(.MissingSentinelBit)
+    // Zero final byte -> MissingSentinelBit
+    assert (try BitlistView.decode([0u8], 16u64)).err() == .Some(.MissingSentinelBit)
+    assert (try BitlistView.decode([24u8, 0u8], 256u64)).err() == .Some(.MissingSentinelBit)
+    // Exceeds max_bits (Bitlist<1> with 2 bits: 0x04 = bit_len 2)
+    assert (try BitlistView.decode([4u8], 1u64)).err() == .Some(.ExceedsMaxLength { provided: 2u64, max: 1u64 })
+    // Too many bytes
+    assert (try BitlistView.decode([0u8, 1u8], 1u64)).is_err()
+    // Push past max_len
+    let bl: Bitlist = Bitlist.new(1u64)
+    bl.push(true)?
+    assert (try bl.push(false)) == .Err(.ExceedsMaxLength { provided: 2u64, max: 1u64 })
+}
+
+// ---------------------------------------------------------------------------
+// 4. Vectors, Lists, Offsets & Variable Homogeneous Collections
+// ---------------------------------------------------------------------------
+
+test "ssz_list_u16_1024_upstream_roots" {
+    // Upstream `src/merkleization/mod.rs`: test_hash_tree_root_of_list (316 * 65535u16)
+    let vals: Vec<u16> = Vec.filled(316u64, 65535u16)
+    let root: [u8; 32] = hash_tree_root_u16_list(vals.view_of(), 1024u64)?
+    assert std.bytes.eq(
+        root,
+        parse_hex_32("0xd20d2246e1438d88de46f6f41c7b041f92b673845e51f2de93b944bf599e63b1")?,
+    )
+
+    // Upstream `test_hash_tree_root_of_empty_list`
+    let empty: [u16; 0] = []
+    let empty_root: [u8; 32] = hash_tree_root_u16_list(empty, 1024u64)?
+    assert std.bytes.eq(
+        empty_root,
+        parse_hex_32("0xc9eece3e14d3c3db45c38bbf69a4cb7464981e2506d8424a0ba450dad9b9af30")?,
+    )
+}
+
+test "ssz_variable_vector_and_list_of_lists_upstream" {
+    // Upstream `src/vector.rs`: Vector<List<u8, 1>, 4> = [[0], [1], [2], []]
+    let wire: [u8; 19] = [
+        16u8, 0u8, 0u8, 0u8,
+        17u8, 0u8, 0u8, 0u8,
+        18u8, 0u8, 0u8, 0u8,
+        19u8, 0u8, 0u8, 0u8,
+        0u8, 1u8, 2u8,
+    ]
+    let vv: VariableListView = VariableListView.decode_vector(wire, 4u64)?
+    assert vv.len() == 4u64
+    assert std.bytes.eq(vv.element_bytes(0u64)?, [0u8])
+    assert std.bytes.eq(vv.element_bytes(1u64)?, [1u8])
+    assert std.bytes.eq(vv.element_bytes(2u64)?, [2u8])
+    assert vv.element_bytes(3u64)?.len() == 0u64
+
+    // Empty variable list is valid, empty variable vector is rejected
+    let empty_list: VariableListView = VariableListView.decode_list([], 4u64)?
+    assert empty_list.len() == 0u64
+    assert (try VariableListView.decode_vector([], 4u64)).is_err()
+
+    // Invalid variable list offsets: first_offset == 0, misaligned, out-of-order, past EOF
+    assert (try VariableListView.decode_list([0u8, 0u8, 0u8, 0u8], 4u64)).is_err()
+    assert (try VariableListView.decode_list([5u8, 0u8, 0u8, 0u8, 0u8], 4u64)).is_err()
+    assert (try VariableListView.decode_list([8u8, 0u8, 0u8, 0u8, 7u8, 0u8, 0u8, 0u8], 4u64)).is_err()
+    assert (try VariableListView.decode_list([12u8, 0u8, 0u8, 0u8, 12u8, 0u8, 0u8, 0u8], 4u64)).is_err()
+}
+
+test "ssz_u64_list_view_and_fixed_list_view" {
+    let w: SszWriter = SszWriter.new()
+    w.write_u64(10u64)
+    w.write_u64(20u64)
+    w.write_u64(30u64)
+    let lv: U64ListView = U64ListView.decode(w.view_of(), 64u64)?
+    assert lv.len() == 3u64
+    assert lv.get(0u64) == .Some(10u64)
+    assert lv.get(1u64) == .Some(20u64)
+    assert lv.get(2u64) == .Some(30u64)
+    assert lv.get(3u64) == .None
+    assert std.bytes.eq(lv.hash_tree_root()?, hash_tree_root_u64_list([10u64, 20u64, 30u64], 64u64)?)
+
+    // Misaligned / exceeds max rejected
+    assert (try U64ListView.decode([1u8, 2u8, 3u8], 64u64)).is_err()
+    assert (try U64ListView.decode(w.view_of(), 2u64)).is_err()
+
+    // FixedListView
+    let fl: FixedListView = FixedListView.decode([1u8, 2u8, 3u8, 4u8, 5u8, 6u8], 3u64, 4u64)?
+    assert fl.len() == 2u64
+    assert std.bytes.eq(fl.element_bytes(0u64)?, [1u8, 2u8, 3u8])
+    assert std.bytes.eq(fl.element_bytes(1u64)?, [4u8, 5u8, 6u8])
+    assert (try FixedListView.decode([1u8, 2u8], 0u64, 4u64)).is_err()
+    assert (try FixedListView.decode([1u8, 2u8, 3u8, 4u8], 3u64, 4u64)).is_err()
+}
+
+// ---------------------------------------------------------------------------
+// 5. Mixed Fixed + Variable Containers & Unions (Upstream `src/container.rs`,
+//    `src/union.rs`, `src/merkleization/mod.rs`, `tests/containers.rs`)
+// ---------------------------------------------------------------------------
+
+test "ssz_mixed_containers_upstream_wire_vectors" {
+    // Upstream `AnotherContainer { a: u32, b: bool, c: List<bool, 32>, d: Vector<bool, 4>, e: u8 }`
+    // fixed size = 4 + 1 + 4(off) + 4 + 1 = 14
+    let buf: [u8; 32] = [0u8; 32]
+    let w: SliceSszWriter = SliceSszWriter.new()
+    w.write_u32(mut buf, 5u32)?
+    w.write_bool(mut buf, true)?
+    let off_c: u64 = w.reserve_offset(mut buf)?
+    w.write_bool(mut buf, false)?
+    w.write_bool(mut buf, false)?
+    w.write_bool(mut buf, false)?
+    w.write_bool(mut buf, false)?
+    w.write_u8(mut buf, 12u8)?
+    w.patch_offset_here(mut buf, 0u64, off_c)?
+    w.write_bool(mut buf, true)?
+    w.write_bool(mut buf, false)?
+
+    let expected: [u8; 16] = [
+        5u8, 0u8, 0u8, 0u8, 1u8, 14u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 12u8, 1u8, 0u8,
+    ]
+    assert w.written_len() == 16u64
+    assert std.bytes.eq(buf[0u64..16u64], expected)
+
+    // Validate container offsets helper
+    validate_container_offsets(14u64, 16u64, [14u64])?
+    assert (try validate_container_offsets(14u64, 16u64, [13u64])).is_err()
+    assert (try validate_container_offsets(14u64, 16u64, [15u64])).is_err()
+    assert (try validate_container_offsets(14u64, 16u64, [14u64, 13u64])).is_err()
+    assert (try validate_container_offsets(14u64, 16u64, [14u64, 17u64])).is_err()
+}
+
+test "ssz_bits_struct_upstream_consensus_roots" {
+    // Upstream `tests/containers.rs`: BitsStruct { a: Bitlist<5>, b: Bitvector<2>, c: Bitvector<1>, d: Bitlist<6>, e: Bitvector<8> }
+    // Case `BitsStruct_lengthy_0`: a=[62], b=[2], c=[1], d=[117], e=[29]
+    let r0: [u8; 32] = merkleize_5(
+        hash_tree_root_bitlist_bytes([62u8], 5u64)?,
+        hash_tree_root_bitvector_bytes([2u8], 2u64)?,
+        hash_tree_root_bitvector_bytes([1u8], 1u64)?,
+        hash_tree_root_bitlist_bytes([117u8], 6u64)?,
+        hash_tree_root_bitvector_bytes([29u8], 8u64)?,
+    )
+    assert std.bytes.eq(r0, parse_hex_32("0x39bb190acc9f76e94c785e87e6d20235be64a0d8913fad03cabcf7ec6929e005")?)
+
+    // Case `BitsStruct_max`: a=[63], b=[3], c=[1], d=[15], e=[255]
+    let r_max: [u8; 32] = merkleize_5(
+        hash_tree_root_bitlist_bytes([63u8], 5u64)?,
+        hash_tree_root_bitvector_bytes([3u8], 2u64)?,
+        hash_tree_root_bitvector_bytes([1u8], 1u64)?,
+        hash_tree_root_bitlist_bytes([15u8], 6u64)?,
+        hash_tree_root_bitvector_bytes([255u8], 8u64)?,
+    )
+    assert std.bytes.eq(r_max, parse_hex_32("0x696fb0974bbb2eb3a5d4a7613f2c3cabf81d28a8e51005e7fcab962da7ebca2b")?)
+
+    // Case `BitsStruct_max_3`: a=[1], b=[3], c=[1], d=[1], e=[255]
+    let r_max3: [u8; 32] = merkleize_5(
+        hash_tree_root_bitlist_bytes([1u8], 5u64)?,
+        hash_tree_root_bitvector_bytes([3u8], 2u64)?,
+        hash_tree_root_bitvector_bytes([1u8], 1u64)?,
+        hash_tree_root_bitlist_bytes([1u8], 6u64)?,
+        hash_tree_root_bitvector_bytes([255u8], 8u64)?,
+    )
+    assert std.bytes.eq(r_max3, parse_hex_32("0x4ba4cfc5cf2a708b0b5fac027a42fd0d03e25ea79114660a4183a9f8ed7fe70f")?)
+}
+
+test "ssz_complex_container_with_union_upstream_mod_test" {
+    // Upstream `src/merkleization/mod.rs` `test_hash_tree_root`:
+    // Foo { a: u32, b: Vector<u32, 4>, c: bool, d: Bitlist<27>, e: Bar(A(u32) | B(List<bool, 32>)), f: Bitvector<4>, g: List<u16, 7> }
+    let d: Bitlist = Bitlist.from_bools([
+        true, false, false, true, true, false, true, false, true, true, false, false,
+        true, true, false, true, false, true, true, false, false, true, true, false,
+        true, false, true,
+    ], 27u64)?
+    let f: Bitvector = Bitvector.from_bools([false, true, false, true])?
+
+    let e_root_1: [u8; 32] = hash_tree_root_union(
+        hash_tree_root_bool_list([true, true, false, false, false, true], 32u64)?,
+        1u8,
+    )
+    let root_1: [u8; 32] = merkleize_7(
+        hash_tree_root_u32(16u32),
+        hash_tree_root_u32_vector([3u32, 2u32, 1u32, 10u32])?,
+        hash_tree_root_bool(true),
+        d.hash_tree_root()?,
+        e_root_1,
+        f.hash_tree_root()?,
+        hash_tree_root_u16_list([1u16, 2u16], 7u64)?,
+    )
+    assert std.bytes.eq(root_1, parse_hex_32("0x7078155bf8f0dc42d8afccec8d9b5aeb54f0a2e8e58fcef3e723f6a867232ce7")?)
+
+    // Mutate: b[2]=44, d.pop(), e = Bar::A(33).
+    // Note: `eth_ssz` clears the popped bit cleanly per the Ethereum Consensus Spec
+    // (avoiding the dirty-bit leak in `ssz_rs 0.9.0`'s `Bitlist::pop()` + `as_raw_slice()`),
+    // yielding the canonical spec root verified independently via SHA-256.
+    assert d.pop() == .Some(true)
+    let e_root_2: [u8; 32] = hash_tree_root_union(hash_tree_root_u32(33u32), 0u8)
+    let root_2: [u8; 32] = merkleize_7(
+        hash_tree_root_u32(16u32),
+        hash_tree_root_u32_vector([3u32, 2u32, 44u32, 10u32])?,
+        hash_tree_root_bool(true),
+        d.hash_tree_root()?,
+        e_root_2,
+        f.hash_tree_root()?,
+        hash_tree_root_u16_list([1u16, 2u16], 7u64)?,
+    )
+    assert std.bytes.eq(root_2, parse_hex_32("0x44880ccc671318dcbde4a2450259ac5c253629cf00634de93a83549e526b4283")?)
+    // Re-encoding and decoding `d` must also preserve the exact canonical root.
+    let d_rt: Bitlist = Bitlist.from_ssz_bytes(d.to_ssz_bytes().view_of(), 27u64)?
+    assert std.bytes.eq(d_rt.hash_tree_root()?, d.hash_tree_root()?)
+}
+
+test "ssz_union_selector_validation_and_option" {
+    // Option<u8> = Union[None, u8]
+    assert validate_union_selector([0u8], 2u8, true)? == 0u8
+    assert validate_union_selector([1u8, 12u8], 2u8, true)? == 1u8
+    // Extra bytes after None variant must fail
+    assert (try validate_union_selector([0u8, 123u8, 234u8], 2u8, true)).is_err()
+    // Out-of-range selector fails
+    assert (try validate_union_selector([2u8, 0u8], 2u8, true)).is_err()
+    assert (try validate_union_selector([], 2u8, true)).is_err()
+    assert (try validate_union_selector([0u8], 0u8, false)).is_err()
+    assert (try validate_union_selector([0u8], 128u8, false)).is_err()
+
+    // None union root == mix_in_selector([0; 32], 0) == ZERO_HASHES[1]
+    assert std.bytes.eq(hash_tree_root_union_none(), zero_hash(1u64)?)
+}
+
+// ---------------------------------------------------------------------------
+// 6. Ethereum Consensus Spec Containers (`consensus.blood`)
+// ---------------------------------------------------------------------------
+
+test "ssz_consensus_checkpoint_beacon_header_and_attestation_data" {
+    let r1: Root = Root.from_bytes([0x11u8; 32])
+    let r2: Root = Root.from_bytes([0x22u8; 32])
+    let r3: Root = Root.from_bytes([0x33u8; 32])
+
+    let cp: Checkpoint = Checkpoint { epoch: 42u64, root: r1 }
+    let cp_bytes: Vec<u8> = cp.to_ssz_bytes()
+    assert cp_bytes.len() == CHECKPOINT_SSZ_SIZE
+    assert Checkpoint.decode(cp_bytes.view_of())? == cp
+    assert std.bytes.eq(
+        cp.hash_tree_root(),
+        parse_hex_32("0x8ac8bb1a0ea605f05cb2a2ce027ec11b8b7310878a86e5afe288b6abb1a07c46")?,
+    )
+
+    let hdr: BeaconBlockHeader = BeaconBlockHeader {
+        slot: 1000u64,
+        proposer_index: 7u64,
+        parent_root: r1,
+        state_root: r2,
+        body_root: r3,
+    }
+    let hdr_bytes: Vec<u8> = hdr.to_ssz_bytes()
+    assert hdr_bytes.len() == BEACON_BLOCK_HEADER_SSZ_SIZE
+    assert BeaconBlockHeader.decode(hdr_bytes.view_of())? == hdr
+    assert std.bytes.eq(
+        hdr.hash_tree_root(),
+        parse_hex_32("0xfd6b385f95dd5e07f39f3e884830c7e6331406d7bcd9a01ea6b0968cc3a1fbe8")?,
+    )
+
+    let ad: AttestationData = AttestationData {
+        slot: 1000u64,
+        index: 3u64,
+        beacon_block_root: r3,
+        source: cp,
+        target: Checkpoint { epoch: 43u64, root: r2 },
+    }
+    let ad_bytes: Vec<u8> = ad.to_ssz_bytes()
+    assert ad_bytes.len() == ATTESTATION_DATA_SSZ_SIZE
+    assert AttestationData.decode(ad_bytes.view_of())? == ad
+    assert std.bytes.eq(
+        ad.hash_tree_root(),
+        parse_hex_32("0x71eda77a2e9b0c76e710b74adc4bfe2180f9473a9528855a34b963e692e5d122")?,
+    )
+}
+
+test "ssz_consensus_eth1_data_deposit_data_and_deposit_chunk" {
+    let r1: Root = Root.from_bytes([0x11u8; 32])
+    let r2: Root = Root.from_bytes([0x22u8; 32])
+
+    let eth1: Eth1Data = Eth1Data { deposit_root: r1, deposit_count: 1024u64, block_hash: r2 }
+    let eth1_bytes: Vec<u8> = eth1.to_ssz_bytes()
+    assert eth1_bytes.len() == ETH1_DATA_SSZ_SIZE
+    assert Eth1Data.decode(eth1_bytes.view_of())? == eth1
+    assert std.bytes.eq(
+        eth1.hash_tree_root(),
+        parse_hex_32("0x8352aaf35925d275b295292743bb78507cc733a422d287b3adf9e84fe041a6ca")?,
+    )
+
+    let dep: DepositData = DepositData {
+        pubkey: [0xAAu8; 48],
+        withdrawal_credentials: r1,
+        amount: 32_000_000_000u64,
+        signature: [0xBBu8; 96],
+    }
+    let dep_bytes: Vec<u8> = dep.to_ssz_bytes()
+    assert dep_bytes.len() == DEPOSIT_DATA_SSZ_SIZE
+    assert DepositData.decode(dep_bytes.view_of())? == dep
+    assert std.bytes.eq(
+        dep.hash_tree_root(),
+        parse_hex_32("0x3ca3bd23536cd9b8ca75a1c2cea7311cb28535bd41206b20ebf5a5c39a2a2fae")?,
+    )
+
+    let dc: DepositChunk = DepositChunk {
+        index: 9u64,
+        amount: 32_000_000_000u64,
+        pubkey_root: r1,
+        withdrawal_credentials: r2,
+        valid: true,
+    }
+    let buf: [u8; 96] = [0u8; 96]
+    let w: SliceSszWriter = SliceSszWriter.new()
+    dc.encode_into(mut w, mut buf)?
+    assert w.written_len() == DEPOSIT_CHUNK_SSZ_SIZE
+    assert DepositChunk.decode(buf[0u64..DEPOSIT_CHUNK_SSZ_SIZE])? == dc
+    assert std.bytes.eq(
+        dc.hash_tree_root(),
+        parse_hex_32("0xf41b56286d1724789fa6a581bde29ee3ad5870fd9404bbb6ed054d254fb49e1f")?,
+    )
+    // Corrupt bool byte -> InvalidBool
+    buf[80u64] = 2u8
+    assert (try DepositChunk.decode(buf[0u64..DEPOSIT_CHUNK_SSZ_SIZE])).is_err()
+}
+
+test "ssz_consensus_attestation_and_view_parity" {
+    let r1: Root = Root.from_bytes([0x11u8; 32])
+    let r2: Root = Root.from_bytes([0x22u8; 32])
+    let r3: Root = Root.from_bytes([0x33u8; 32])
+    let bits: Bitlist = Bitlist.from_ssz_bytes([0x0Fu8, 0x05u8], MAX_VALIDATORS_PER_COMMITTEE)?
+    let att: Attestation = Attestation {
+        aggregation_bits: bits,
+        data: AttestationData {
+            slot: 1000u64,
+            index: 3u64,
+            beacon_block_root: r3,
+            source: Checkpoint { epoch: 42u64, root: r1 },
+            target: Checkpoint { epoch: 43u64, root: r2 },
+        },
+        signature: [0xBBu8; 96],
+    }
+    let wire: Vec<u8> = att.to_ssz_bytes()?
+    assert wire.len() == ATTESTATION_FIXED_SIZE + 2u64
+
+    let att_dec: Attestation = Attestation.decode(wire.view_of())?
+    assert att_dec == att
+    let view: AttestationView = AttestationView.decode(wire.view_of())?
+    assert view.aggregation_bits.len() == 10u64
+    assert view.data == att.data
+
+    let expected_root: [u8; 32] = parse_hex_32("0x1aeec29cd7ff6714a4d4bec7fc996398a36bc3c4a1cd89f9818e36e7cd827c4d")?
+    assert std.bytes.eq(att.hash_tree_root()?, expected_root)
+    assert std.bytes.eq(view.hash_tree_root()?, expected_root)
+
+    // Re-encode via SliceSszWriter matches byte-for-byte
+    let out: [u8; 300] = [0u8; 300]
+    let sw: SliceSszWriter = SliceSszWriter.new()
+    view.encode_into(mut sw, mut out)?
+    assert sw.written_len() == wire.len()
+    assert std.bytes.eq(out[0u64..sw.written_len()], wire.view_of())
+
+    // Corrupt offset -> rejected
+    out[0u64] = 227u8
+    assert (try AttestationView.decode(out[0u64..sw.written_len()])).is_err()
+}
+
+test "ssz_error_to_str_and_writer_bounds" {
+    // Ensure human-readable error formatting works across variants
+    let e1: SszError = .InvalidBool { byte: 9u8, at: 3u64 }
+    assert e1.to_str().contains("9")
+    let e2: SszError = .BufferTooSmall { needed: 32u64, available: 8u64 }
+    assert e2.to_str().contains("32")
+    let e3: SszError = .MissingSentinelBit
+    assert e3.to_str().contains("sentinel")
+
+    // SliceSszWriter overflow check
+    let tiny: [u8; 3] = [0u8; 3]
+    let sw: SliceSszWriter = SliceSszWriter.new()
+    assert (try sw.write_u32(mut tiny, 42u32)) == .Err(.BufferTooSmall { needed: 4u64, available: 3u64 })
+    assert (try SliceSszWriter.patch_offset(mut tiny, 0u64, MAX_ENCODED_LENGTH)).is_err()
+}
+
+// ---------------------------------------------------------------------------
+// 7. Additional Official `ssz_rs 0.9.0` Vectors & Reader/Writer Edge Cases
+// ---------------------------------------------------------------------------
+
+test "ssz_u128_additional_upstream_random_vectors" {
+    // Upstream `tests/uints.rs`: uint_128_last_byte_empty & uint_128_random_1..2
+    let last_empty: [u8; 16] = [
+        0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+        0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x00u8,
+    ]
+    assert std.bytes.eq(
+        decode_u128(last_empty)?.hash_tree_root(),
+        parse_hex_32("0xffffffffffffffffffffffffffffff0000000000000000000000000000000000")?,
+    )
+
+    let r1: [u8; 16] = [
+        0xb0u8, 0x3cu8, 0x11u8, 0x74u8, 0xebu8, 0xe3u8, 0x65u8, 0xe0u8,
+        0x18u8, 0xa5u8, 0xb8u8, 0x87u8, 0x51u8, 0x69u8, 0x58u8, 0xaau8,
+    ]
+    assert std.bytes.eq(
+        decode_u128(r1)?.hash_tree_root(),
+        parse_hex_32("0xb03c1174ebe365e018a5b887516958aa00000000000000000000000000000000")?,
+    )
+}
+
+test "ssz_bitvector_additional_upstream_vectors_3_5_513_random" {
+    assert std.bytes.eq(
+        hash_tree_root_bitvector_bytes([7u8], 3u64)?,
+        parse_hex_32("0x0700000000000000000000000000000000000000000000000000000000000000")?,
+    )
+    assert std.bytes.eq(
+        hash_tree_root_bitvector_bytes([31u8], 5u64)?,
+        parse_hex_32("0x1f00000000000000000000000000000000000000000000000000000000000000")?,
+    )
+    let b513_rand: [u8; 65] = [
+        35u8, 7u8, 207u8, 77u8, 114u8, 9u8, 148u8, 22u8, 93u8, 128u8, 20u8, 64u8, 206u8, 32u8, 22u8, 204u8,
+        234u8, 200u8, 252u8, 243u8, 1u8, 27u8, 216u8, 80u8, 138u8, 122u8, 252u8, 100u8, 16u8, 87u8, 153u8, 189u8,
+        121u8, 111u8, 50u8, 2u8, 193u8, 3u8, 227u8, 15u8, 13u8, 117u8, 201u8, 41u8, 104u8, 97u8, 61u8, 253u8,
+        57u8, 156u8, 134u8, 135u8, 194u8, 28u8, 100u8, 62u8, 189u8, 36u8, 213u8, 231u8, 15u8, 225u8, 31u8, 196u8,
+        0u8,
+    ]
+    assert std.bytes.eq(
+        hash_tree_root_bitvector_bytes(b513_rand, 513u64)?,
+        parse_hex_32("0x84f06e5024cc71b8162c3a96f4b743505481722da5a281a6aaa69791b9f79283")?,
+    )
+}
+
+test "ssz_bitlist_16_additional_upstream_zero_and_random_vectors" {
+    assert std.bytes.eq(
+        hash_tree_root_bitlist_bytes([0u8, 64u8], 16u64)?,
+        parse_hex_32("0x69713c9ac33bde909bd8763512e69a7f523d544adcfb8c892e24bc8f6341ea16")?,
+    )
+    assert std.bytes.eq(
+        hash_tree_root_bitlist_bytes([0u8, 2u8], 16u64)?,
+        parse_hex_32("0x7b460f51b362b95b384743dda74f56fbcd35f4d8e7ebda7206632e60c91e663d")?,
+    )
+    assert std.bytes.eq(
+        hash_tree_root_bitlist_bytes([64u8], 16u64)?,
+        parse_hex_32("0x7d360196d14b15261c9e5f576df8dc8b48d18d79b4198f167741052747704352")?,
+    )
+    assert std.bytes.eq(
+        hash_tree_root_bitlist_bytes([59u8, 1u8], 16u64)?,
+        parse_hex_32("0x8bd00e1a82454504a094276182544df713103259ba3f96133871a55281b44d18")?,
+    )
+    assert std.bytes.eq(
+        hash_tree_root_bitlist_bytes([104u8, 23u8], 16u64)?,
+        parse_hex_32("0x160937bf5c6f4256c285385214969c965a8c841be474c62d7ed3c184ec3cdb69")?,
+    )
+}
+
+test "ssz_bits_struct_additional_upstream_chaos_and_lengthy_vectors" {
+    // Upstream `tests/containers.rs`: BitsStruct_lengthy_1, BitsStruct_lengthy_chaos_0, BitsStruct_max_chaos_0
+    let r_len1: [u8; 32] = merkleize_5(
+        hash_tree_root_bitlist_bytes([50u8], 5u64)?,
+        hash_tree_root_bitvector_bytes([3u8], 2u64)?,
+        hash_tree_root_bitvector_bytes([1u8], 1u64)?,
+        hash_tree_root_bitlist_bytes([88u8], 6u64)?,
+        hash_tree_root_bitvector_bytes([92u8], 8u64)?,
+    )
+    assert std.bytes.eq(r_len1, parse_hex_32("0x105a099af0fed50f5972d242475878035e14d2322e5c2a12e8ac5cc41cdc9dbe")?)
+
+    let r_chaos0: [u8; 32] = merkleize_5(
+        hash_tree_root_bitlist_bytes([51u8], 5u64)?,
+        hash_tree_root_bitvector_bytes([1u8], 2u64)?,
+        hash_tree_root_bitvector_bytes([1u8], 1u64)?,
+        hash_tree_root_bitlist_bytes([94u8], 6u64)?,
+        hash_tree_root_bitvector_bytes([252u8], 8u64)?,
+    )
+    assert std.bytes.eq(r_chaos0, parse_hex_32("0x8615f5ce488e94a1a5b01d715a1931806ef7b5064acc413c6e3f30a16247effe")?)
+
+    let r_max_c0: [u8; 32] = merkleize_5(
+        hash_tree_root_bitlist_bytes([15u8], 5u64)?,
+        hash_tree_root_bitvector_bytes([3u8], 2u64)?,
+        hash_tree_root_bitvector_bytes([1u8], 1u64)?,
+        hash_tree_root_bitlist_bytes([15u8], 6u64)?,
+        hash_tree_root_bitvector_bytes([255u8], 8u64)?,
+    )
+    assert std.bytes.eq(r_max_c0, parse_hex_32("0xf4d67e998921885ee4480b12b72a3fa729ac54f8b6c5b7e02bfc5be185bcec3a")?)
+}
+
+test "ssz_container_some_and_yet_another_upstream" {
+    // Upstream `src/container.rs`:
+    // SomeContainer { a: 5u32, b: true, c: List<bool, 32>([true, false]) }
+    let w: SszWriter = SszWriter.new()
+    w.write_u32(5u32)
+    w.write_bool(true)
+    let off: u64 = w.reserve_offset()
+    w.patch_offset_here(0u64, off)?
+    w.write_bool(true)
+    w.write_bool(false)
+    let expected: [u8; 11] = [5u8, 0u8, 0u8, 0u8, 1u8, 9u8, 0u8, 0u8, 0u8, 1u8, 0u8]
+    assert std.bytes.eq(w.view_of(), expected)
+
+    // VarTestStruct { a: u16, b: List<u16, 1024>, c: u8 } extra odd byte in List<u16>
+    // wire: [5, 0, 7, 0, 0, 0, 5, 255] -> fixed=7, b slice = [255] (len 1, not multiple of 2!)
+    let bad_var: [u8; 8] = [5u8, 0u8, 7u8, 0u8, 0u8, 0u8, 5u8, 255u8]
+    let r: SszReader = SszReader.new(bad_var)
+    let _ = r.read_u16()?
+    let b_off: u64 = r.read_offset()?
+    let _ = r.read_u8()?
+    validate_container_offsets(7u64, bad_var.len(), [b_off])?
+    let b_slice: [u8] = r.slice_range(b_off, bad_var.len())?
+    assert (try FixedListView.decode(b_slice, 2u64, 1024u64)).is_err()
+}
+
+test "ssz_reader_bitfields_union_and_slice_range" {
+    let w: SszWriter = SszWriter.new()
+    w.write_union_selector(2u8)?
+    w.write_u8(0x0Du8) // Bitvector<4> = 1101
+    w.write_u8(0x06u8) // Bitlist<16> = [false, true]
+    let bytes: [u8] = w.view_of()
+
+    let r: SszReader = SszReader.new(bytes)
+    assert r.read_union_selector(4u8)? == 2u8
+    let bv: [u8] = r.validate_bitvector(4u64)?
+    assert bv.len() == 1u64 && bv[0u64] == 0x0Du8
+    let bl_len: u64 = r.validate_bitlist(16u64)?
+    assert bl_len == 2u64
+    r.finish()?
+
+    // slice_range errors
+    assert (try r.slice_range(2u64, 1u64)).is_err()
+    assert (try r.slice_range(0u64, 99u64)).is_err()
+    // read_union_selector invalid
+    let r2: SszReader = SszReader.new([5u8])
+    assert (try r2.read_union_selector(3u8)).is_err()
+}
+
+test "ssz_growable_writer_clear_and_patch_errors" {
+    let w: SszWriter = SszWriter.new()
+    assert w.is_empty()
+    let s0: u64 = w.reserve_offset()
+    w.write_u128(U128.from_u64(77u64))
+    w.write_u256(U256.from_u64(88u64))
+    w.patch_offset_here(0u64, s0)?
+    assert w.len() == 52u64
+    assert std.bytes.load_u32_le(w.view_of(), 0u64) == 52u32
+
+    assert (try w.patch_offset(0u64, MAX_ENCODED_LENGTH)).is_err()
+    assert (try w.patch_offset(50u64, 4u64)).is_err()
+    assert (try w.write_union_selector(127u8)).is_err()
+
+    w.clear()
+    assert w.is_empty() && w.len() == 0u64
+}
+
+test "ssz_consensus_truncation_and_trailing_rejected" {
+    assert (try Checkpoint.decode([0u8; 39])).is_err()
+    assert (try Checkpoint.decode([0u8; 41])).is_err()
+    assert (try BeaconBlockHeader.decode([0u8; 111])).is_err()
+    assert (try BeaconBlockHeader.decode([0u8; 113])).is_err()
+    assert (try AttestationData.decode([0u8; 127])).is_err()
+    assert (try AttestationData.decode([0u8; 129])).is_err()
+    assert (try Eth1Data.decode([0u8; 71])).is_err()
+    assert (try Eth1Data.decode([0u8; 73])).is_err()
+    assert (try DepositData.decode([0u8; 183])).is_err()
+    assert (try DepositData.decode([0u8; 185])).is_err()
+    assert (try DepositChunk.decode([0u8; 80])).is_err()
+    assert (try DepositChunk.decode([0u8; 82])).is_err()
+    assert (try AttestationView.decode([0u8; 228])).is_err() // empty bitlist
+}
+
+test "ssz_basic_vector_bool_1_and_16_upstream" {
+    // Upstream `tests/basic_vector.rs`
+    assert std.bytes.eq(
+        hash_tree_root_bool_vector([true])?,
+        parse_hex_32("0x0100000000000000000000000000000000000000000000000000000000000000")?,
+    )
+    assert std.bytes.eq(
+        hash_tree_root_bool_vector([false])?,
+        parse_hex_32("0x0000000000000000000000000000000000000000000000000000000000000000")?,
+    )
+    let all_true_16: [bool; 16] = [true; 16]
+    assert std.bytes.eq(
+        hash_tree_root_bool_vector(all_true_16)?,
+        parse_hex_32("0x0101010101010101010101010101010100000000000000000000000000000000")?,
+    )
+    let empty_b: [bool; 0] = []
+    assert (try hash_tree_root_bool_vector(empty_b)).is_err()
+}
+
+test "ssz_u256_be_le_bit_boundaries" {
+    let v: U256 = U256.from_le_limbs(1u64, 1u64 << 63u64, 0u64, 1u64 << 63u64)
+    assert v.bit(0u64)
+    assert !v.bit(1u64)
+    assert v.bit(127u64)
+    assert !v.bit(128u64)
+    assert v.bit(255u64)
+    assert !v.bit(256u64)
+    assert U256.from_u128(U128.from_le_limbs(5u64, 9u64)) == U256.from_le_limbs(5u64, 9u64, 0u64, 0u64)
+    assert U256.zero().is_zero() && !U256.one().is_zero()
+}

@@ -1,0 +1,630 @@
+/// Canonical Ethereum Consensus Specification SSZ containers:
+/// - `Checkpoint` (fixed, 40 bytes)
+/// - `BeaconBlockHeader` (fixed, 112 bytes)
+/// - `AttestationData` (fixed, 128 bytes)
+/// - `Eth1Data` (fixed, 72 bytes)
+/// - `DepositData` (fixed, 184 bytes)
+/// - `DepositChunk` (fixed, 81 bytes)
+/// - `Attestation` (variable, owned `Bitlist<2048>`) and zero-alloc `AttestationView`
+///
+/// Every container implements strict canonical SSZ decode, zero-allocation
+/// `encode_into`, growable `encode_to_writer` / `to_ssz_bytes`, and exact
+/// Ethereum Consensus Spec SHA-256 `hash_tree_root`.
+namespace eth_ssz
+
+/// Maximum committee size for `Attestation.aggregation_bits` (`MAX_VALIDATORS_PER_COMMITTEE`).
+pub const MAX_VALIDATORS_PER_COMMITTEE: u64 = 2048u64
+
+/// Fixed SSZ byte size of [[Checkpoint]] (`8 + 32`).
+pub const CHECKPOINT_SSZ_SIZE: u64 = 40u64
+
+/// Fixed SSZ byte size of [[BeaconBlockHeader]] (`8 + 8 + 32 + 32 + 32`).
+pub const BEACON_BLOCK_HEADER_SSZ_SIZE: u64 = 112u64
+
+/// Fixed SSZ byte size of [[AttestationData]] (`8 + 8 + 32 + 40 + 40`).
+pub const ATTESTATION_DATA_SSZ_SIZE: u64 = 128u64
+
+/// Fixed SSZ byte size of [[Eth1Data]] (`32 + 8 + 32`).
+pub const ETH1_DATA_SSZ_SIZE: u64 = 72u64
+
+/// Fixed SSZ byte size of [[DepositData]] (`48 + 32 + 8 + 96`).
+pub const DEPOSIT_DATA_SSZ_SIZE: u64 = 184u64
+
+/// Fixed SSZ byte size of [[DepositChunk]] (`8 + 8 + 32 + 32 + 1`).
+pub const DEPOSIT_CHUNK_SSZ_SIZE: u64 = 81u64
+
+/// Fixed part byte size of [[Attestation]] (`4 + 128 + 96`).
+pub const ATTESTATION_FIXED_SIZE: u64 = 228u64
+
+// ---------------------------------------------------------------------------
+// 1. `Checkpoint` (Ethereum Consensus Spec Phase 0)
+// ---------------------------------------------------------------------------
+
+/// Ethereum Consensus `Checkpoint` container (`epoch: Epoch`, `root: Root`).
+@derive(Copy, Eq, Hash, Show)
+pub struct Checkpoint {
+    pub epoch: u64
+    pub root: Root
+}
+
+/// Returns the zero-initialized [[Checkpoint]].
+@inline(always)
+pub fn Checkpoint.zero() -> Checkpoint {
+    Checkpoint { epoch: 0u64, root: Root.zero() }
+}
+
+/// Decodes a [[Checkpoint]] from `r` without enforcing EOF (for embedded container fields).
+@inline
+pub fn Checkpoint.decode_from(mut r: SszReader) -> Checkpoint fails { SszError } {
+    let epoch: u64 = r.read_u64()?
+    let root: Root = r.read_root()?
+    Checkpoint { epoch, root }
+}
+
+/// Decodes a standalone [[Checkpoint]] from exact 40-byte SSZ encoding.
+@inline
+pub fn Checkpoint.decode(bytes: [u8]) -> Checkpoint fails { SszError } {
+    let r: SszReader = SszReader.new(bytes)
+    let v: Checkpoint = Checkpoint.decode_from(mut r)?
+    r.finish()?
+    v
+}
+
+/// Encodes `v` into `dst` via `w` with zero allocations.
+@inline
+pub fn Checkpoint.encode_into(v: Checkpoint, mut w: SliceSszWriter, mut dst: [u8]) fails { SszError } {
+    w.write_u64(mut dst, v.epoch)?
+    w.write_root(mut dst, v.root)?
+}
+
+/// Appends `v` to a growable [[SszWriter]].
+@inline
+pub fn Checkpoint.encode_to_writer(v: Checkpoint, mut w: SszWriter) {
+    w.write_u64(v.epoch)
+    w.write_root(v.root)
+}
+
+/// Serializes `v` into a newly allocated 40-byte `Vec<u8>`.
+pub fn Checkpoint.to_ssz_bytes(v: Checkpoint) -> Vec<u8> {
+    let w: SszWriter = SszWriter.with_capacity(CHECKPOINT_SSZ_SIZE)
+    v.encode_to_writer(mut w)
+    w.into_vec()
+}
+
+/// Computes `hash_tree_root(Checkpoint)` (`merkleize_2(pack(epoch), root)`).
+@inline
+pub fn Checkpoint.hash_tree_root(v: Checkpoint) -> [u8; 32] {
+    merkleize_2(hash_tree_root_u64(v.epoch), v.root.bytes)
+}
+
+// ---------------------------------------------------------------------------
+// 2. `BeaconBlockHeader` (Ethereum Consensus Spec Phase 0)
+// ---------------------------------------------------------------------------
+
+/// Ethereum Consensus `BeaconBlockHeader` container.
+@derive(Eq, Hash, Show)
+pub struct BeaconBlockHeader {
+    pub slot: u64
+    pub proposer_index: u64
+    pub parent_root: Root
+    pub state_root: Root
+    pub body_root: Root
+}
+
+/// Returns the zero-initialized [[BeaconBlockHeader]].
+@inline(always)
+pub fn BeaconBlockHeader.zero() -> BeaconBlockHeader {
+    BeaconBlockHeader {
+        slot: 0u64,
+        proposer_index: 0u64,
+        parent_root: Root.zero(),
+        state_root: Root.zero(),
+        body_root: Root.zero(),
+    }
+}
+
+/// Decodes a [[BeaconBlockHeader]] from `r`.
+@inline
+pub fn BeaconBlockHeader.decode_from(mut r: SszReader) -> BeaconBlockHeader fails { SszError } {
+    let slot: u64 = r.read_u64()?
+    let proposer_index: u64 = r.read_u64()?
+    let parent_root: Root = r.read_root()?
+    let state_root: Root = r.read_root()?
+    let body_root: Root = r.read_root()?
+    BeaconBlockHeader { slot, proposer_index, parent_root, state_root, body_root }
+}
+
+/// Decodes a standalone [[BeaconBlockHeader]] from exact 112-byte SSZ encoding.
+@inline
+pub fn BeaconBlockHeader.decode(bytes: [u8]) -> BeaconBlockHeader fails { SszError } {
+    let r: SszReader = SszReader.new(bytes)
+    let v: BeaconBlockHeader = BeaconBlockHeader.decode_from(mut r)?
+    r.finish()?
+    v
+}
+
+/// Encodes `v` into `dst` via `w` with zero allocations.
+@inline
+pub fn BeaconBlockHeader.encode_into(
+    v: BeaconBlockHeader,
+    mut w: SliceSszWriter,
+    mut dst: [u8],
+) fails { SszError } {
+    w.write_u64(mut dst, v.slot)?
+    w.write_u64(mut dst, v.proposer_index)?
+    w.write_root(mut dst, v.parent_root)?
+    w.write_root(mut dst, v.state_root)?
+    w.write_root(mut dst, v.body_root)?
+}
+
+/// Appends `v` to a growable [[SszWriter]].
+@inline
+pub fn BeaconBlockHeader.encode_to_writer(v: BeaconBlockHeader, mut w: SszWriter) {
+    w.write_u64(v.slot)
+    w.write_u64(v.proposer_index)
+    w.write_root(v.parent_root)
+    w.write_root(v.state_root)
+    w.write_root(v.body_root)
+}
+
+/// Serializes `v` into a newly allocated 112-byte `Vec<u8>`.
+pub fn BeaconBlockHeader.to_ssz_bytes(v: BeaconBlockHeader) -> Vec<u8> {
+    let w: SszWriter = SszWriter.with_capacity(BEACON_BLOCK_HEADER_SSZ_SIZE)
+    v.encode_to_writer(mut w)
+    w.into_vec()
+}
+
+/// Computes `hash_tree_root(BeaconBlockHeader)` (5 fields -> depth 3 Merkle tree).
+@inline
+pub fn BeaconBlockHeader.hash_tree_root(v: BeaconBlockHeader) -> [u8; 32] {
+    merkleize_5(
+        hash_tree_root_u64(v.slot),
+        hash_tree_root_u64(v.proposer_index),
+        v.parent_root.bytes,
+        v.state_root.bytes,
+        v.body_root.bytes,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// 3. `AttestationData` (Ethereum Consensus Spec Phase 0)
+// ---------------------------------------------------------------------------
+
+/// Ethereum Consensus `AttestationData` container.
+@derive(Eq, Hash, Show)
+pub struct AttestationData {
+    pub slot: u64
+    pub index: u64
+    pub beacon_block_root: Root
+    pub source: Checkpoint
+    pub target: Checkpoint
+}
+
+/// Returns the zero-initialized [[AttestationData]].
+@inline(always)
+pub fn AttestationData.zero() -> AttestationData {
+    AttestationData {
+        slot: 0u64,
+        index: 0u64,
+        beacon_block_root: Root.zero(),
+        source: Checkpoint.zero(),
+        target: Checkpoint.zero(),
+    }
+}
+
+/// Decodes an [[AttestationData]] from `r`.
+@inline
+pub fn AttestationData.decode_from(mut r: SszReader) -> AttestationData fails { SszError } {
+    let slot: u64 = r.read_u64()?
+    let index: u64 = r.read_u64()?
+    let beacon_block_root: Root = r.read_root()?
+    let source: Checkpoint = Checkpoint.decode_from(mut r)?
+    let target: Checkpoint = Checkpoint.decode_from(mut r)?
+    AttestationData { slot, index, beacon_block_root, source, target }
+}
+
+/// Decodes a standalone [[AttestationData]] from exact 128-byte SSZ encoding.
+@inline
+pub fn AttestationData.decode(bytes: [u8]) -> AttestationData fails { SszError } {
+    let r: SszReader = SszReader.new(bytes)
+    let v: AttestationData = AttestationData.decode_from(mut r)?
+    r.finish()?
+    v
+}
+
+/// Encodes `v` into `dst` via `w` with zero allocations.
+@inline
+pub fn AttestationData.encode_into(
+    v: AttestationData,
+    mut w: SliceSszWriter,
+    mut dst: [u8],
+) fails { SszError } {
+    w.write_u64(mut dst, v.slot)?
+    w.write_u64(mut dst, v.index)?
+    w.write_root(mut dst, v.beacon_block_root)?
+    v.source.encode_into(mut w, mut dst)?
+    v.target.encode_into(mut w, mut dst)?
+}
+
+/// Appends `v` to a growable [[SszWriter]].
+@inline
+pub fn AttestationData.encode_to_writer(v: AttestationData, mut w: SszWriter) {
+    w.write_u64(v.slot)
+    w.write_u64(v.index)
+    w.write_root(v.beacon_block_root)
+    v.source.encode_to_writer(mut w)
+    v.target.encode_to_writer(mut w)
+}
+
+/// Serializes `v` into a newly allocated 128-byte `Vec<u8>`.
+pub fn AttestationData.to_ssz_bytes(v: AttestationData) -> Vec<u8> {
+    let w: SszWriter = SszWriter.with_capacity(ATTESTATION_DATA_SSZ_SIZE)
+    v.encode_to_writer(mut w)
+    w.into_vec()
+}
+
+/// Computes `hash_tree_root(AttestationData)` (5 fields -> depth 3 Merkle tree).
+@inline
+pub fn AttestationData.hash_tree_root(v: AttestationData) -> [u8; 32] {
+    merkleize_5(
+        hash_tree_root_u64(v.slot),
+        hash_tree_root_u64(v.index),
+        v.beacon_block_root.bytes,
+        v.source.hash_tree_root(),
+        v.target.hash_tree_root(),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// 4. `Eth1Data` (Ethereum Consensus Spec Phase 0)
+// ---------------------------------------------------------------------------
+
+/// Ethereum Consensus `Eth1Data` container.
+@derive(Eq, Hash, Show)
+pub struct Eth1Data {
+    pub deposit_root: Root
+    pub deposit_count: u64
+    pub block_hash: Root
+}
+
+/// Returns the zero-initialized [[Eth1Data]].
+@inline(always)
+pub fn Eth1Data.zero() -> Eth1Data {
+    Eth1Data { deposit_root: Root.zero(), deposit_count: 0u64, block_hash: Root.zero() }
+}
+
+/// Decodes an [[Eth1Data]] from `r`.
+@inline
+pub fn Eth1Data.decode_from(mut r: SszReader) -> Eth1Data fails { SszError } {
+    let deposit_root: Root = r.read_root()?
+    let deposit_count: u64 = r.read_u64()?
+    let block_hash: Root = r.read_root()?
+    Eth1Data { deposit_root, deposit_count, block_hash }
+}
+
+/// Decodes a standalone [[Eth1Data]] from exact 72-byte SSZ encoding.
+@inline
+pub fn Eth1Data.decode(bytes: [u8]) -> Eth1Data fails { SszError } {
+    let r: SszReader = SszReader.new(bytes)
+    let v: Eth1Data = Eth1Data.decode_from(mut r)?
+    r.finish()?
+    v
+}
+
+/// Encodes `v` into `dst` via `w` with zero allocations.
+@inline
+pub fn Eth1Data.encode_into(v: Eth1Data, mut w: SliceSszWriter, mut dst: [u8]) fails { SszError } {
+    w.write_root(mut dst, v.deposit_root)?
+    w.write_u64(mut dst, v.deposit_count)?
+    w.write_root(mut dst, v.block_hash)?
+}
+
+/// Appends `v` to a growable [[SszWriter]].
+@inline
+pub fn Eth1Data.encode_to_writer(v: Eth1Data, mut w: SszWriter) {
+    w.write_root(v.deposit_root)
+    w.write_u64(v.deposit_count)
+    w.write_root(v.block_hash)
+}
+
+/// Serializes `v` into a newly allocated 72-byte `Vec<u8>`.
+pub fn Eth1Data.to_ssz_bytes(v: Eth1Data) -> Vec<u8> {
+    let w: SszWriter = SszWriter.with_capacity(ETH1_DATA_SSZ_SIZE)
+    v.encode_to_writer(mut w)
+    w.into_vec()
+}
+
+/// Computes `hash_tree_root(Eth1Data)` (3 fields -> depth 2 Merkle tree).
+@inline
+pub fn Eth1Data.hash_tree_root(v: Eth1Data) -> [u8; 32] {
+    merkleize_3(v.deposit_root.bytes, hash_tree_root_u64(v.deposit_count), v.block_hash.bytes)
+}
+
+// ---------------------------------------------------------------------------
+// 5. `DepositData` (Ethereum Consensus Spec Phase 0)
+// ---------------------------------------------------------------------------
+
+/// Ethereum Consensus `DepositData` container (`pubkey: BLSPubkey`,
+/// `withdrawal_credentials: Bytes32`, `amount: Gwei`, `signature: BLSSignature`).
+@derive(Eq, Show)
+pub struct DepositData {
+    pub pubkey: [u8; 48]
+    pub withdrawal_credentials: Root
+    pub amount: u64
+    pub signature: [u8; 96]
+}
+
+/// Returns the zero-initialized [[DepositData]].
+@inline
+pub fn DepositData.zero() -> DepositData {
+    DepositData {
+        pubkey: [0u8; 48],
+        withdrawal_credentials: Root.zero(),
+        amount: 0u64,
+        signature: [0u8; 96],
+    }
+}
+
+/// Decodes a [[DepositData]] from `r`.
+@inline
+pub fn DepositData.decode_from(mut r: SszReader) -> DepositData fails { SszError } {
+    let pubkey: [u8; 48] = r.read_bytes_48()?
+    let withdrawal_credentials: Root = r.read_root()?
+    let amount: u64 = r.read_u64()?
+    let signature: [u8; 96] = r.read_bytes_96()?
+    DepositData { pubkey, withdrawal_credentials, amount, signature }
+}
+
+/// Decodes a standalone [[DepositData]] from exact 184-byte SSZ encoding.
+@inline
+pub fn DepositData.decode(bytes: [u8]) -> DepositData fails { SszError } {
+    let r: SszReader = SszReader.new(bytes)
+    let v: DepositData = DepositData.decode_from(mut r)?
+    r.finish()?
+    v
+}
+
+/// Encodes `v` into `dst` via `w` with zero allocations.
+@inline
+pub fn DepositData.encode_into(
+    v: DepositData,
+    mut w: SliceSszWriter,
+    mut dst: [u8],
+) fails { SszError } {
+    w.write_bytes_48(mut dst, v.pubkey)?
+    w.write_root(mut dst, v.withdrawal_credentials)?
+    w.write_u64(mut dst, v.amount)?
+    w.write_bytes_96(mut dst, v.signature)?
+}
+
+/// Appends `v` to a growable [[SszWriter]].
+@inline
+pub fn DepositData.encode_to_writer(v: DepositData, mut w: SszWriter) {
+    w.write_bytes_48(v.pubkey)
+    w.write_root(v.withdrawal_credentials)
+    w.write_u64(v.amount)
+    w.write_bytes_96(v.signature)
+}
+
+/// Serializes `v` into a newly allocated 184-byte `Vec<u8>`.
+pub fn DepositData.to_ssz_bytes(v: DepositData) -> Vec<u8> {
+    let w: SszWriter = SszWriter.with_capacity(DEPOSIT_DATA_SSZ_SIZE)
+    v.encode_to_writer(mut w)
+    w.into_vec()
+}
+
+/// Computes `hash_tree_root(DepositData)` (4 fields -> depth 2 Merkle tree).
+@inline
+pub fn DepositData.hash_tree_root(v: DepositData) -> [u8; 32] {
+    let pk0: [u8; 32] = load_chunk_32(v.pubkey, 0u64)
+    let pk1: [u8; 32] = [0u8; 32]
+    std.simd.u8x16.store(std.simd.u8x16.load(v.pubkey, 32u64), mut pk1, 0u64)
+    let pk_root: [u8; 32] = hash_nodes(pk0, pk1)
+
+    let s0: [u8; 32] = load_chunk_32(v.signature, 0u64)
+    let s1: [u8; 32] = load_chunk_32(v.signature, 32u64)
+    let s2: [u8; 32] = load_chunk_32(v.signature, 64u64)
+    let sig_root: [u8; 32] = merkleize_3(s0, s1, s2)
+
+    merkleize_4(
+        pk_root,
+        v.withdrawal_credentials.bytes,
+        hash_tree_root_u64(v.amount),
+        sig_root,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// 6. `DepositChunk` (Fixed 81-Byte Consensus Deposit Entry)
+// ---------------------------------------------------------------------------
+
+/// Compact fixed-size consensus deposit entry (`81` bytes).
+@derive(Eq, Hash, Show)
+pub struct DepositChunk {
+    pub index: u64
+    pub amount: u64
+    pub pubkey_root: Root
+    pub withdrawal_credentials: Root
+    pub valid: bool
+}
+
+/// Returns the zero-initialized [[DepositChunk]].
+@inline(always)
+pub fn DepositChunk.zero() -> DepositChunk {
+    DepositChunk {
+        index: 0u64,
+        amount: 0u64,
+        pubkey_root: Root.zero(),
+        withdrawal_credentials: Root.zero(),
+        valid: false,
+    }
+}
+
+/// Decodes a [[DepositChunk]] from `r`.
+@inline
+pub fn DepositChunk.decode_from(mut r: SszReader) -> DepositChunk fails { SszError } {
+    let index: u64 = r.read_u64()?
+    let amount: u64 = r.read_u64()?
+    let pubkey_root: Root = r.read_root()?
+    let withdrawal_credentials: Root = r.read_root()?
+    let valid: bool = r.read_bool()?
+    DepositChunk { index, amount, pubkey_root, withdrawal_credentials, valid }
+}
+
+/// Decodes a standalone [[DepositChunk]] from exact 81-byte SSZ encoding.
+@inline
+pub fn DepositChunk.decode(bytes: [u8]) -> DepositChunk fails { SszError } {
+    let r: SszReader = SszReader.new(bytes)
+    let v: DepositChunk = DepositChunk.decode_from(mut r)?
+    r.finish()?
+    v
+}
+
+/// Encodes `v` into `dst` via `w` with zero allocations.
+@inline
+pub fn DepositChunk.encode_into(
+    v: DepositChunk,
+    mut w: SliceSszWriter,
+    mut dst: [u8],
+) fails { SszError } {
+    w.write_u64(mut dst, v.index)?
+    w.write_u64(mut dst, v.amount)?
+    w.write_root(mut dst, v.pubkey_root)?
+    w.write_root(mut dst, v.withdrawal_credentials)?
+    w.write_bool(mut dst, v.valid)?
+}
+
+/// Appends `v` to a growable [[SszWriter]].
+@inline
+pub fn DepositChunk.encode_to_writer(v: DepositChunk, mut w: SszWriter) {
+    w.write_u64(v.index)
+    w.write_u64(v.amount)
+    w.write_root(v.pubkey_root)
+    w.write_root(v.withdrawal_credentials)
+    w.write_bool(v.valid)
+}
+
+/// Computes `hash_tree_root(DepositChunk)` (5 fields -> depth 3 Merkle tree).
+@inline
+pub fn DepositChunk.hash_tree_root(v: DepositChunk) -> [u8; 32] {
+    merkleize_5(
+        hash_tree_root_u64(v.index),
+        hash_tree_root_u64(v.amount),
+        v.pubkey_root.bytes,
+        v.withdrawal_credentials.bytes,
+        hash_tree_root_bool(v.valid),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// 7. `AttestationView` (Zero-Alloc) & Owned `Attestation` (Phase 0)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation `@derive(Copy)` view of an Ethereum Consensus Phase 0 `Attestation`.
+///
+/// Layout: `offset(aggregation_bits): u32 LE == 228` | `data: AttestationData (128B)` |
+/// `signature: [u8; 96]` | `aggregation_bits: Bitlist<2048>`.
+pub struct AttestationView {
+    pub aggregation_bits: BitlistView
+    pub data: AttestationData
+    pub signature: [u8; 96]
+}
+
+/// Decodes and strictly validates an [[AttestationView]] with zero heap allocations.
+@inline
+pub fn AttestationView.decode(bytes: [u8]) -> AttestationView fails { SszError } {
+    let r: SszReader = SszReader.new(bytes)
+    let bits_offset: u64 = r.read_offset()?
+    if bits_offset != ATTESTATION_FIXED_SIZE {
+        fail .InvalidOffset { offset: bits_offset, expected: ATTESTATION_FIXED_SIZE }
+    }
+    let data: AttestationData = AttestationData.decode_from(mut r)?
+    let signature: [u8; 96] = r.read_bytes_96()?
+    let bits_slice: [u8] = r.slice_range(bits_offset, bytes.len())?
+    let aggregation_bits: BitlistView = BitlistView.decode(bits_slice, MAX_VALIDATORS_PER_COMMITTEE)?
+    AttestationView { aggregation_bits, data, signature }
+}
+
+/// Encodes `v` into `dst` via `w` with zero heap allocations.
+@inline
+pub fn AttestationView.encode_into(
+    v: AttestationView,
+    mut w: SliceSszWriter,
+    mut dst: [u8],
+) fails { SszError } {
+    let base: u64 = w.written_len()
+    let bits_slot: u64 = w.reserve_offset(mut dst)?
+    v.data.encode_into(mut w, mut dst)?
+    w.write_bytes_96(mut dst, v.signature)?
+    w.patch_offset_here(mut dst, base, bits_slot)?
+    v.aggregation_bits.encode_into(mut w, mut dst)?
+}
+
+/// Computes `hash_tree_root(AttestationView)` with zero heap allocations.
+@inline
+pub fn AttestationView.hash_tree_root(v: AttestationView) -> [u8; 32] fails { SszError } {
+    let bits_root: [u8; 32] = v.aggregation_bits.hash_tree_root()?
+    let data_root: [u8; 32] = v.data.hash_tree_root()
+    let s0: [u8; 32] = load_chunk_32(v.signature, 0u64)
+    let s1: [u8; 32] = load_chunk_32(v.signature, 32u64)
+    let s2: [u8; 32] = load_chunk_32(v.signature, 64u64)
+    let sig_root: [u8; 32] = merkleize_3(s0, s1, s2)
+    merkleize_3(bits_root, data_root, sig_root)
+}
+
+/// Owned Ethereum Consensus Phase 0 `Attestation` container.
+@derive(Eq, Show)
+pub struct Attestation {
+    pub aggregation_bits: Bitlist
+    pub data: AttestationData
+    pub signature: [u8; 96]
+}
+
+/// Decodes an owned [[Attestation]] from canonical SSZ bytes.
+pub fn Attestation.decode(bytes: [u8]) -> Attestation fails { SszError } {
+    let view: AttestationView = AttestationView.decode(bytes)?
+    let bits: Bitlist = Bitlist.from_ssz_bytes(view.aggregation_bits.wire_bytes(), MAX_VALIDATORS_PER_COMMITTEE)?
+    Attestation { aggregation_bits: bits, data: view.data, signature: view.signature }
+}
+
+/// Encodes an owned [[Attestation]] into `dst` via `w` with zero allocations.
+pub fn Attestation.encode_into(
+    v: Attestation,
+    mut w: SliceSszWriter,
+    mut dst: [u8],
+) fails { SszError } {
+    let base: u64 = w.written_len()
+    let bits_slot: u64 = w.reserve_offset(mut dst)?
+    v.data.encode_into(mut w, mut dst)?
+    w.write_bytes_96(mut dst, v.signature)?
+    w.patch_offset_here(mut dst, base, bits_slot)?
+    v.aggregation_bits.encode_into(mut w, mut dst)?
+}
+
+/// Appends an owned [[Attestation]] to a growable [[SszWriter]].
+pub fn Attestation.encode_to_writer(v: Attestation, mut w: SszWriter) fails { SszError } {
+    let base: u64 = w.len()
+    let bits_slot: u64 = w.reserve_offset()
+    v.data.encode_to_writer(mut w)
+    w.write_bytes_96(v.signature)
+    w.patch_offset_here(base, bits_slot)?
+    v.aggregation_bits.encode_to_writer(mut w)
+}
+
+/// Serializes an owned [[Attestation]] to a newly allocated `Vec<u8>`.
+pub fn Attestation.to_ssz_bytes(v: Attestation) -> Vec<u8> fails { SszError } {
+    let w: SszWriter = SszWriter.with_capacity(ATTESTATION_FIXED_SIZE + v.aggregation_bits.encoded_len())
+    v.encode_to_writer(mut w)?
+    w.into_vec()
+}
+
+/// Computes `hash_tree_root(Attestation)`.
+pub fn Attestation.hash_tree_root(v: Attestation) -> [u8; 32] fails { SszError } {
+    let bits_root: [u8; 32] = v.aggregation_bits.hash_tree_root()?
+    let data_root: [u8; 32] = v.data.hash_tree_root()
+    let s0: [u8; 32] = load_chunk_32(v.signature, 0u64)
+    let s1: [u8; 32] = load_chunk_32(v.signature, 32u64)
+    let s2: [u8; 32] = load_chunk_32(v.signature, 64u64)
+    let sig_root: [u8; 32] = merkleize_3(s0, s1, s2)
+    merkleize_3(bits_root, data_root, sig_root)
+}

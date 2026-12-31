@@ -1,0 +1,418 @@
+/// Exhaustive SHA-256 SSZ Merkleization unit tests ported from `ssz_rs 0.9.0`
+/// (`src/merkleization/mod.rs` and `src/merkleization/proofs.rs`): `ZERO_HASHES`,
+/// streaming `MerkleHasher`, `MerklePacker`, small-arity combinators, virtual
+/// zero-subtree padding up to `2^63`, and `is_valid_merkle_branch`.
+namespace eth_ssz
+
+// ---------------------------------------------------------------------------
+// Reference Naive Full-Tree Merkleizer (for independent cross-verification)
+// ---------------------------------------------------------------------------
+
+priv fn merkleize_full_tree_ref(chunks: [Root], limit: Option<u64>) -> [u8; 32] fails { SszError } {
+    let count: u64 = chunks.len()
+    let lim: u64 = match limit {
+        .Some(v) => {
+            if count > v {
+                fail .ExceedsMaxLength { provided: count, max: v }
+            }
+            v
+        },
+        .None => count,
+    }
+    let leaves: u64 = next_power_of_two(lim)?
+    let layer: Vec<Root> = Vec.with_capacity(leaves)
+    let i: u64 = 0u64
+    while i < count {
+        layer.push(chunks[i])
+        i += 1u64
+    }
+    while layer.len() < leaves {
+        layer.push(Root.zero())
+    }
+    while layer.len() > 1u64 {
+        let next_len: u64 = layer.len() >> 1u64
+        let next: Vec<Root> = Vec.with_capacity(next_len)
+        let j: u64 = 0u64
+        while j < next_len {
+            let h: [u8; 32] = hash_nodes(layer[j * 2u64].bytes, layer[j * 2u64 + 1u64].bytes)
+            next.push(Root.from_bytes(h))
+            j += 1u64
+        }
+        layer = next
+    }
+    layer[0u64].bytes
+}
+
+// ---------------------------------------------------------------------------
+// 1. ZERO_HASHES & Geometry Tests
+// ---------------------------------------------------------------------------
+
+test "merkle_zero_hashes_recurrence_all_64_levels" {
+    let prev: [u8; 32] = zero_hash(0u64)?
+    assert std.bytes.eq(prev, [0u8; 32])
+
+    let d: u64 = 1u64
+    while d < MAX_MERKLE_DEPTH {
+        let expected: [u8; 32] = hash_nodes(prev, prev)
+        let stored: [u8; 32] = zero_hash(d)?
+        assert std.bytes.eq(stored, expected)
+        prev = stored
+        d += 1u64
+    }
+    assert (try zero_hash(64u64)) == .Err(.DepthOverflow { depth: 64u64 })
+}
+
+test "merkle_next_power_of_two_and_depth_boundaries" {
+    assert next_power_of_two(0u64)? == 1u64
+    assert next_power_of_two(1u64)? == 1u64
+    assert next_power_of_two(2u64)? == 2u64
+    assert next_power_of_two(3u64)? == 4u64
+    assert next_power_of_two(4u64)? == 4u64
+    assert next_power_of_two(5u64)? == 8u64
+    assert next_power_of_two(1024u64)? == 1024u64
+    assert next_power_of_two(1025u64)? == 2048u64
+    assert next_power_of_two(1u64 << 63u64)? == (1u64 << 63u64)
+    assert (try next_power_of_two((1u64 << 63u64) + 1u64)).is_err()
+
+    assert merkle_depth(0u64)? == 0u64
+    assert merkle_depth(1u64)? == 0u64
+    assert merkle_depth(2u64)? == 1u64
+    assert merkle_depth(3u64)? == 2u64
+    assert merkle_depth(4u64)? == 2u64
+    assert merkle_depth(5u64)? == 3u64
+    assert merkle_depth(8u64)? == 3u64
+    assert merkle_depth(9u64)? == 4u64
+    assert merkle_depth(1u64 << 63u64)? == 63u64
+    assert (try merkle_depth((1u64 << 63u64) + 1u64)).is_err()
+}
+
+// ---------------------------------------------------------------------------
+// 2. Upstream `ssz_rs 0.9.0` Merkleization Vectors
+// ---------------------------------------------------------------------------
+
+test "merkle_upstream_basic_empty_and_single" {
+    assert std.bytes.eq(merkleize_chunks([], .None)?, [0u8; 32])
+    let r_bool: [u8; 32] = merkleize_packed_bytes([1u8], .None)?
+    let exp: [u8; 32] = [0u8; 32]
+    exp[0u64] = 1u8
+    assert std.bytes.eq(r_bool, exp)
+
+    // 4 bools [true, false, false, true]
+    let r4: [u8; 32] = hash_tree_root_bool_vector([true, false, false, true])?
+    let exp4: [u8; 32] = [0u8; 32]
+    exp4[0u64] = 1u8
+    exp4[3u64] = 1u8
+    assert std.bytes.eq(r4, exp4)
+}
+
+test "merkle_upstream_naive_merkleize_chunks_vectors" {
+    // All 6 vectors from `ssz_rs/src/merkleization/mod.rs` `test_naive_merkleize_chunks`
+    let c0_2: [u8; 64] = [0u8; 64]
+    assert std.bytes.eq(
+        merkleize_chunks(c0_2, .Some(2u64))?,
+        parse_hex_32("0xf5a5fd42d16a20302798ef6ed309979b43003d2320d9f0e8ea9831a92759fb4b")?,
+    )
+
+    let c1_2: [u8; 64] = [1u8; 64]
+    assert std.bytes.eq(
+        merkleize_chunks(c1_2, .Some(2u64))?,
+        parse_hex_32("0x7c8975e1e60a5c8337f28edf8c33c3b180360b7279644a9bc1af3c51e6220bf5")?,
+    )
+
+    let c0_1: [u8; 32] = [0u8; 32]
+    assert std.bytes.eq(
+        merkleize_chunks(c0_1, .Some(4u64))?,
+        parse_hex_32("0xdb56114e00fdd4c1f85c892bf35ac9a89289aaecb1ebd0a96cde606a748b5d71")?,
+    )
+
+    let c1_1: [u8; 32] = [1u8; 32]
+    assert std.bytes.eq(
+        merkleize_chunks(c1_1, .Some(4u64))?,
+        parse_hex_32("0x29797eded0e83376b70f2bf034cc0811ae7f1414653b1d720dfd18f74cf13309")?,
+    )
+
+    let c2_1: [u8; 32] = [2u8; 32]
+    assert std.bytes.eq(
+        merkleize_chunks(c2_1, .Some(8u64))?,
+        parse_hex_32("0xfa4cf775712aa8a2fe5dcb5a517d19b2e9effcf58ff311b9fd8e4a7d308e6d00")?,
+    )
+
+    let c1_5: [u8; 160] = [1u8; 160]
+    assert std.bytes.eq(
+        merkleize_chunks(c1_5, .Some(8u64))?,
+        parse_hex_32("0x0ae67e34cba4ad2bbfea5dc39e6679b444021522d861fab00f05063c54341289")?,
+    )
+}
+
+test "merkle_upstream_virtual_padding_3_5_6_chunks" {
+    // Upstream `test_merkleize_chunks`
+    let c1_3: [u8; 96] = [1u8; 96]
+    assert std.bytes.eq(
+        merkleize_chunks(c1_3, .Some(4u64))?,
+        parse_hex_32("0x65aa94f2b59e517abd400cab655f42821374e433e41b8fe599f6bb15484adcec")?,
+    )
+
+    let c1_5: [u8; 160] = [1u8; 160]
+    assert std.bytes.eq(
+        merkleize_chunks(c1_5, .Some(8u64))?,
+        parse_hex_32("0x0ae67e34cba4ad2bbfea5dc39e6679b444021522d861fab00f05063c54341289")?,
+    )
+
+    let c1_6: [u8; 192] = [1u8; 192]
+    assert std.bytes.eq(
+        merkleize_chunks(c1_6, .Some(8u64))?,
+        parse_hex_32("0x0ef7df63c204ef203d76145627b8083c49aa7c55ebdee2967556f55a4f65a238")?,
+    )
+}
+
+test "merkle_upstream_many_virtual_nodes_depth_10_and_63" {
+    // Upstream `test_merkleize_chunks_with_many_virtual_nodes`:
+    // 5 chunks of [1; 32] with limit 2^10 = 1024
+    let h10: MerkleHasher = MerkleHasher.new()
+    let i: u64 = 0u64
+    while i < 5u64 {
+        h10.push_chunk([1u8; 32])
+        i += 1u64
+    }
+    assert std.bytes.eq(
+        h10.finish_with_limit(1024u64)?,
+        parse_hex_32("0x2647cb9e26bd83eeb0982814b2ac4d6cc4a65d0d98637f1a73a4c06d3db0e6ce")?,
+    )
+
+    // 70 chunks of [1; 32] with limit 2^63!
+    let h63: MerkleHasher = MerkleHasher.new()
+    let j: u64 = 0u64
+    while j < 70u64 {
+        h63.push_chunk([1u8; 32])
+        j += 1u64
+    }
+    assert std.bytes.eq(
+        h63.finish_with_limit(1u64 << 63u64)?,
+        parse_hex_32("0x9317695d95b5a3b46e976b5a9cbfcfccb600accaddeda9ac867cc9669b862979")?,
+    )
+}
+
+test "merkle_small_arity_combinators_2_to_8_match_streaming_and_ref" {
+    let cs: [Root; 8] = [
+        Root.from_bytes([0x10u8; 32]),
+        Root.from_bytes([0x21u8; 32]),
+        Root.from_bytes([0x32u8; 32]),
+        Root.from_bytes([0x43u8; 32]),
+        Root.from_bytes([0x54u8; 32]),
+        Root.from_bytes([0x65u8; 32]),
+        Root.from_bytes([0x76u8; 32]),
+        Root.from_bytes([0x87u8; 32]),
+    ]
+    assert std.bytes.eq(merkleize_2(cs[0u64].bytes, cs[1u64].bytes), merkleize_full_tree_ref(cs[0u64..2u64], .None)?)
+    assert std.bytes.eq(merkleize_3(cs[0u64].bytes, cs[1u64].bytes, cs[2u64].bytes), merkleize_full_tree_ref(cs[0u64..3u64], .None)?)
+    assert std.bytes.eq(merkleize_4(cs[0u64].bytes, cs[1u64].bytes, cs[2u64].bytes, cs[3u64].bytes), merkleize_full_tree_ref(cs[0u64..4u64], .None)?)
+    assert std.bytes.eq(merkleize_5(cs[0u64].bytes, cs[1u64].bytes, cs[2u64].bytes, cs[3u64].bytes, cs[4u64].bytes), merkleize_full_tree_ref(cs[0u64..5u64], .None)?)
+    assert std.bytes.eq(merkleize_6(cs[0u64].bytes, cs[1u64].bytes, cs[2u64].bytes, cs[3u64].bytes, cs[4u64].bytes, cs[5u64].bytes), merkleize_full_tree_ref(cs[0u64..6u64], .None)?)
+    assert std.bytes.eq(merkleize_7(cs[0u64].bytes, cs[1u64].bytes, cs[2u64].bytes, cs[3u64].bytes, cs[4u64].bytes, cs[5u64].bytes, cs[6u64].bytes), merkleize_full_tree_ref(cs[0u64..7u64], .None)?)
+    assert std.bytes.eq(merkleize_8(cs[0u64].bytes, cs[1u64].bytes, cs[2u64].bytes, cs[3u64].bytes, cs[4u64].bytes, cs[5u64].bytes, cs[6u64].bytes, cs[7u64].bytes), merkleize_full_tree_ref(cs[0u64..8u64], .None)?)
+}
+
+test "merkle_hasher_reset_and_limit_errors" {
+    let h: MerkleHasher = MerkleHasher.new()
+    h.push_u64_chunk(1u64)
+    h.push_u64_chunk(2u64)
+    h.push_u64_chunk(3u64)
+    assert h.count() == 3u64
+    let r1: [u8; 32] = h.finish()?
+    assert (try h.finish_with_limit(2u64)) == .Err(.ExceedsMaxLength { provided: 3u64, max: 2u64 })
+
+    // Reset and compute a different tree
+    h.reset()
+    assert h.count() == 0u64
+    assert std.bytes.eq(h.finish_with_limit(8u64)?, zero_hash(3u64)?)
+
+    h.push_u64_chunk(1u64)
+    h.push_u64_chunk(2u64)
+    h.push_u64_chunk(3u64)
+    assert std.bytes.eq(h.finish()?, r1)
+}
+
+test "merkle_packer_matches_merkleize_packed_bytes_and_large_path" {
+    // Test both <= 128 chunks (SmallMerkleStack) and > 128 chunks (full MerkleHasher)
+    let big: Vec<u8> = Vec.with_capacity(4200u64)
+    let i: u64 = 0u64
+    while i < 4200u64 {
+        big.push(((i * 37u64 + 13u64) & 0xFFu64).to_u8())
+        i += 1u64
+    }
+    let sl: [u8] = big.view_of()
+    let r_direct: [u8; 32] = merkleize_packed_bytes(sl, .Some(256u64))?
+
+    let p: MerklePacker = MerklePacker.new()
+    p.push_bytes(sl[0u64..17u64])
+    p.push_bytes(sl[17u64..1000u64])
+    p.push_bytes(sl[1000u64..4199u64])
+    p.push_u8(sl[4199u64])
+    let r_stream: [u8; 32] = p.finish_with_limit(256u64)?
+    assert std.bytes.eq(r_direct, r_stream)
+
+    // Compare with full-tree reference (132 chunks -> 256 leaves)
+    let roots: Vec<Root> = Vec.new()
+    let at: u64 = 0u64
+    while at < sl.len() {
+        let chunk: [u8; 32] = [0u8; 32]
+        let take: u64 = if sl.len() - at < 32u64 { sl.len() - at } else { 32u64 }
+        copy_bytes_into(mut chunk, 0u64, sl[at..at + take])
+        roots.push(Root.from_bytes(chunk))
+        at += 32u64
+    }
+    assert std.bytes.eq(r_direct, merkleize_full_tree_ref(roots.view_of(), .Some(256u64))?)
+}
+
+test "merkle_byte_list_and_fixed_bytes_roots" {
+    // 48-byte pubkey and 96-byte signature fast paths vs general merkleize_packed_bytes
+    let pk: [u8; 48] = [0x5Au8; 48]
+    assert std.bytes.eq(hash_tree_root_fixed_bytes(pk)?, merkleize_packed_bytes(pk, .None)?)
+
+    let sig: [u8; 96] = [0xC3u8; 96]
+    assert std.bytes.eq(hash_tree_root_fixed_bytes(sig)?, merkleize_packed_bytes(sig, .None)?)
+
+    let bl_root: [u8; 32] = hash_tree_root_byte_list([1u8, 2u8, 3u8, 4u8], 64u64)?
+    let expected: [u8; 32] = mix_in_length(merkleize_packed_bytes([1u8, 2u8, 3u8, 4u8], .Some(2u64))?, 4u64)
+    assert std.bytes.eq(bl_root, expected)
+    assert (try hash_tree_root_byte_list([1u8, 2u8, 3u8], 2u64)).is_err()
+    assert (try hash_tree_root_fixed_bytes([])).is_err()
+}
+
+test "merkle_roots_list_and_bool_list" {
+    let rs: [Root; 3] = [
+        Root.from_bytes([0x01u8; 32]),
+        Root.from_bytes([0x02u8; 32]),
+        Root.from_bytes([0x03u8; 32]),
+    ]
+    let got: [u8; 32] = hash_tree_root_roots_list(rs, 8u64)?
+    let exp: [u8; 32] = mix_in_length(merkleize_full_tree_ref(rs, .Some(8u64))?, 3u64)
+    assert std.bytes.eq(got, exp)
+    assert (try hash_tree_root_roots_list(rs, 2u64)).is_err()
+
+    let b_root: [u8; 32] = hash_tree_root_bool_list([true, false, true], 32u64)?
+    let b_exp: [u8; 32] = mix_in_length(merkleize_packed_bytes([1u8, 0u8, 1u8], .Some(1u64))?, 3u64)
+    assert std.bytes.eq(b_root, b_exp)
+    assert (try hash_tree_root_bool_list([true, false], 1u64)).is_err()
+}
+
+// ---------------------------------------------------------------------------
+// 3. Merkle Proof Verification (Upstream `src/merkleization/proofs.rs`)
+// ---------------------------------------------------------------------------
+
+test "merkle_branch_proof_upstream_vector" {
+    // Exact vector from `ssz_rs/src/merkleization/proofs.rs` `test_basic_proof`
+    let leaf: [u8; 32] = parse_hex_32("94159da973dfa9e40ed02535ee57023ba2d06bad1017e451055470967eb71cd5")?
+    let branch: [Root; 4] = [
+        Root.from_hex("8f594dbb4f4219ad4967f86b9cccdb26e37e44995a291582a431eef36ecba45c")?,
+        Root.from_hex("f8c2ed25e9c31399d4149dcaa48c51f394043a6a1297e65780a5979e3d7bb77c")?,
+        Root.from_hex("382ba9638ce263e802593b387538faefbaed106e9f51ce793d405f161b105ee6")?,
+        Root.from_hex("c78009fdf07fc56a11f122370658a353aaa542ed63e44c4bc15ff4cd105ab33c")?,
+    ]
+    let root: [u8; 32] = parse_hex_32("27097c728aade54ff1376d5954681f6d45c282a81596ef19183148441b754abb")?
+    assert is_valid_merkle_branch(leaf, branch, 3u64, 2u64, root)
+
+    // Wrong index, wrong leaf, short branch, wrong depth all rejected
+    assert !is_valid_merkle_branch(leaf, branch, 3u64, 3u64, root)
+    assert !is_valid_merkle_branch(leaf, branch[0u64..2u64], 3u64, 2u64, root)
+    assert !is_valid_merkle_branch(leaf, branch, 64u64, 2u64, root)
+    let bad_leaf: [u8; 32] = leaf
+    bad_leaf[0u64] = bad_leaf[0u64] ^ 1u8
+    assert !is_valid_merkle_branch(bad_leaf, branch, 3u64, 2u64, root)
+}
+
+test "merkle_mix_in_length_and_selector_vectors" {
+    let z: [u8; 32] = [0u8; 32]
+    assert std.bytes.eq(mix_in_length(z, 0u64), zero_hash(1u64)?)
+    assert std.bytes.eq(mix_in_selector(z, 0u8), zero_hash(1u64)?)
+    assert !std.bytes.eq(mix_in_length(z, 1u64), mix_in_length(z, 0u64))
+    assert std.bytes.eq(mix_in_length(z, 1u64), mix_in_selector(z, 1u8))
+    assert std.bytes.eq(mix_in_length(z, 126u64), mix_in_selector(z, 126u8))
+}
+
+test "merkle_chunks_misaligned_rejected" {
+    assert (try merkleize_chunks([0u8; 31], .None)).is_err()
+    assert (try merkleize_chunks([0u8; 33], .None)).is_err()
+}
+
+test "merkle_hasher_typed_chunk_push_helpers" {
+    let h: MerkleHasher = MerkleHasher.new()
+    h.push_bool_chunk(true)
+    h.push_u8_chunk(0x42u8)
+    h.push_u16_chunk(1337u16)
+    h.push_u32_chunk(0x1122_3344u32)
+    h.push_u64_chunk(0x0102_0304_0506_0708u64)
+    h.push_u128_chunk(U128.from_le_limbs(1u64, 2u64))
+    h.push_u256_chunk(U256.from_u64(99u64))
+    let got: [u8; 32] = h.finish()?
+    let expected: [u8; 32] = merkleize_7(
+        hash_tree_root_bool(true),
+        hash_tree_root_u8(0x42u8),
+        hash_tree_root_u16(1337u16),
+        hash_tree_root_u32(0x1122_3344u32),
+        hash_tree_root_u64(0x0102_0304_0506_0708u64),
+        hash_tree_root_u128(U128.from_le_limbs(1u64, 2u64)),
+        hash_tree_root_u256(U256.from_u64(99u64)),
+    )
+    assert std.bytes.eq(got, expected)
+}
+
+test "merkle_packer_typed_push_helpers" {
+    let p: MerklePacker = MerklePacker.new()
+    p.push_bool(true)
+    p.push_u8(0xAAu8)
+    p.push_u16(0x1234u16)
+    p.push_u32(0x5678_9ABCu32)
+    p.push_u64(0xDEAD_BEEF_CAFE_BABEu64)
+    p.push_u128(U128.from_le_limbs(10u64, 20u64))
+    p.push_u256(U256.from_le_limbs(1u64, 2u64, 3u64, 4u64))
+    let r_pack: [u8; 32] = p.finish()?
+
+    let w: SszWriter = SszWriter.new()
+    w.write_bool(true)
+    w.write_u8(0xAAu8)
+    w.write_u16(0x1234u16)
+    w.write_u32(0x5678_9ABCu32)
+    w.write_u64(0xDEAD_BEEF_CAFE_BABEu64)
+    w.write_u128(U128.from_le_limbs(10u64, 20u64))
+    w.write_u256(U256.from_le_limbs(1u64, 2u64, 3u64, 4u64))
+    assert std.bytes.eq(r_pack, merkleize_packed_bytes(w.view_of(), .None)?)
+}
+
+test "merkle_hasher_reusable_merkleize_packed_and_bitlist" {
+    let h: MerkleHasher = MerkleHasher.new()
+    let r1: [u8; 32] = h.merkleize_packed([0x55u8; 70], .Some(4u64))?
+    assert std.bytes.eq(r1, merkleize_packed_bytes([0x55u8; 70], .Some(4u64))?)
+
+    let r2: [u8; 32] = h.hash_bitlist_bytes([160u8, 92u8, 1u8], 16u64)?
+    assert std.bytes.eq(r2, parse_hex_32("0x6232812aa34ca3e9ce77374f8915f059832b1671edbbe38e8816196b2be450d5")?)
+
+    let r3: [u8; 32] = h.hash_bitlist_bytes([1u8], 2048u64)?
+    assert std.bytes.eq(r3, hash_tree_root_bitlist_bytes([1u8], 2048u64)?)
+}
+
+test "merkle_u64_list_wire_matches_slice_and_rejects_bad_input" {
+    let vals: [u64; 5] = [1u64, 2u64, 3u64, 4u64, 5u64]
+    let buf: [u8; 40] = [0u8; 40]
+    let sw: SliceSszWriter = SliceSszWriter.new()
+    let i: u64 = 0u64
+    while i < 5u64 {
+        sw.write_u64(mut buf, vals[i])?
+        i += 1u64
+    }
+    assert std.bytes.eq(
+        hash_tree_root_u64_list_wire(buf, 64u64)?,
+        hash_tree_root_u64_list(vals, 64u64)?,
+    )
+    assert (try hash_tree_root_u64_list_wire(buf[0u64..7u64], 64u64)).is_err()
+    assert (try hash_tree_root_u64_list_wire(buf, 4u64)).is_err()
+}
+
+test "merkle_root_from_branch_depth_zero_and_errors" {
+    let leaf: [u8; 32] = [0x42u8; 32]
+    let empty: [Root; 0] = []
+    assert std.bytes.eq(merkle_root_from_branch(leaf, empty, 0u64, 0u64)?, leaf)
+    assert is_valid_merkle_branch(leaf, empty, 0u64, 0u64, leaf)
+    assert (try merkle_root_from_branch(leaf, empty, 1u64, 0u64)).is_err()
+    assert (try merkle_root_from_branch(leaf, empty, 64u64, 0u64)).is_err()
+}

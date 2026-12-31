@@ -1,0 +1,588 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs, `std.Tape` property
+/// tests, and zero-trap fuzzing suites for `eth_ssz`.
+namespace eth_ssz
+
+// ---------------------------------------------------------------------------
+// 1. `@budget(max_heap_allocs: 0)` Zero-Allocation Proofs
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_wire_primitives_and_offsets() -> u64 fails { SszError } {
+    let buf: [u8; 128] = [0u8; 128]
+    let w: SliceSszWriter = SliceSszWriter.new()
+    w.write_bool(mut buf, true)?
+    w.write_u8(mut buf, 0xABu8)?
+    w.write_u16(mut buf, 0x1234u16)?
+    w.write_u32(mut buf, 0xDEAD_BEEFu32)?
+    w.write_u64(mut buf, 0x0123_4567_89AB_CDEFu64)?
+    w.write_u128(mut buf, U128.from_le_limbs(11u64, 22u64))?
+    w.write_u256(mut buf, U256.from_le_limbs(1u64, 2u64, 3u64, 4u64))?
+    let slot: u64 = w.reserve_offset(mut buf)?
+    w.patch_offset_here(mut buf, 0u64, slot)?
+    w.write_bytes_32(mut buf, [0x77u8; 32])?
+
+    let written: u64 = w.written_len()
+    let r: SszReader = SszReader.new(buf[0u64..written])
+    assert r.read_bool()?
+    assert r.read_u8()? == 0xABu8
+    assert r.read_u16()? == 0x1234u16
+    assert r.read_u32()? == 0xDEAD_BEEFu32
+    assert r.read_u64()? == 0x0123_4567_89AB_CDEFu64
+    assert r.read_u128()? == U128.from_le_limbs(11u64, 22u64)
+    assert r.read_u256()? == U256.from_le_limbs(1u64, 2u64, 3u64, 4u64)
+    let off: u64 = r.read_offset()?
+    assert off == 68u64
+    let tail: [u8; 32] = r.read_bytes_32()?
+    assert tail[0u64] == 0x77u8
+    r.finish()?
+    written
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_views_and_bitfields() -> u64 fails { SszError } {
+    let bv_wire: [u8; 4] = [114u8, 223u8, 100u8, 21u8]
+    let bv: BitvectorView = BitvectorView.decode(bv_wire, 31u64)?
+    let bv_root: [u8; 32] = bv.hash_tree_root()?
+    assert bv_root[0u64] == 114u8
+
+    let bl_wire: [u8; 3] = [160u8, 92u8, 1u8]
+    let bl: BitlistView = BitlistView.decode(bl_wire, 16u64)?
+    let bl_root: [u8; 32] = bl.hash_tree_root()?
+    assert bl_root[0u64] == 0x62u8
+
+    let u64_buf: [u8; 32] = [0u8; 32]
+    let sw: SliceSszWriter = SliceSszWriter.new()
+    sw.write_u64(mut u64_buf, 100u64)?
+    sw.write_u64(mut u64_buf, 200u64)?
+    sw.write_u64(mut u64_buf, 300u64)?
+    let lv: U64ListView = U64ListView.decode(u64_buf[0u64..24u64], 64u64)?
+    let lv_root: [u8; 32] = lv.hash_tree_root()?
+
+    let vv_wire: [u8; 19] = [
+        16u8, 0u8, 0u8, 0u8, 17u8, 0u8, 0u8, 0u8, 18u8, 0u8, 0u8, 0u8, 19u8, 0u8, 0u8, 0u8,
+        0u8, 1u8, 2u8,
+    ]
+    let vv: VariableListView = VariableListView.decode_vector(vv_wire, 4u64)?
+    assert vv.element_bytes(2u64)?[0u64] == 2u8
+
+    bv_root[0u64].to_u64() + bl_root[0u64].to_u64() + lv_root[0u64].to_u64() + lv.len()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_merkle_hasher_streaming_depth_63() -> u64 fails { SszError } {
+    // Streaming 70 chunks with limit 2^63, ZERO heap allocations!
+    let h: MerkleHasher = MerkleHasher.new()
+    let i: u64 = 0u64
+    while i < 70u64 {
+        h.push_chunk([1u8; 32])
+        i += 1u64
+    }
+    let r63: [u8; 32] = h.finish_with_limit(1u64 << 63u64)?
+    assert r63[0u64] == 0x93u8 && r63[31u64] == 0x79u8
+
+    // Streaming byte packer + mix_in_length + mix_in_selector
+    let p: MerklePacker = MerklePacker.new()
+    p.push_u64(42u64)
+    p.push_u64(99u64)
+    p.push_bytes([7u8; 40])
+    let r_pack: [u8; 32] = p.finish_with_limit(8u64)?
+    let r_len: [u8; 32] = mix_in_length(r_pack, 56u64)
+    let r_sel: [u8; 32] = mix_in_selector(r_len, 3u8)
+
+    // Zero-alloc merkle proof check
+    let branch: [Root; 2] = [Root.from_bytes(r_pack), Root.from_bytes(r_len)]
+    let root: [u8; 32] = hash_nodes(hash_nodes(r_sel, branch[0u64].bytes), branch[1u64].bytes)
+    assert is_valid_merkle_branch(r_sel, branch, 2u64, 0u64, root)
+    r63[0u64].to_u64() + root[0u64].to_u64()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_consensus_decode_htr_reencode() -> u64 fails { SszError } {
+    let r1: Root = Root.from_bytes([0x11u8; 32])
+    let r2: Root = Root.from_bytes([0x22u8; 32])
+    let r3: Root = Root.from_bytes([0x33u8; 32])
+
+    let hdr: BeaconBlockHeader = BeaconBlockHeader {
+        slot: 1000u64, proposer_index: 7u64, parent_root: r1, state_root: r2, body_root: r3,
+    }
+    let buf: [u8; 300] = [0u8; 300]
+    let w: SliceSszWriter = SliceSszWriter.new()
+    hdr.encode_into(mut w, mut buf)?
+    let hdr2: BeaconBlockHeader = BeaconBlockHeader.decode(buf[0u64..w.written_len()])?
+    let hdr_root: [u8; 32] = hdr2.hash_tree_root()
+    assert hdr_root[0u64] == 0xFDu8
+
+    // AttestationView full zero-alloc encode -> decode -> hash_tree_root -> re-encode
+    let bits_v: BitlistView = BitlistView.decode([0x0Fu8, 0x05u8], MAX_VALIDATORS_PER_COMMITTEE)?
+    let att_v: AttestationView = AttestationView {
+        aggregation_bits: bits_v,
+        data: AttestationData {
+            slot: 1000u64,
+            index: 3u64,
+            beacon_block_root: r3,
+            source: Checkpoint { epoch: 42u64, root: r1 },
+            target: Checkpoint { epoch: 43u64, root: r2 },
+        },
+        signature: [0xBBu8; 96],
+    }
+    w.reset()
+    att_v.encode_into(mut w, mut buf)?
+    let att_len: u64 = w.written_len()
+    let dec_v: AttestationView = AttestationView.decode(buf[0u64..att_len])?
+    let att_root: [u8; 32] = dec_v.hash_tree_root()?
+    assert att_root[0u64] == 0x1Au8
+
+    let reenc: [u8; 300] = [0u8; 300]
+    let w2: SliceSszWriter = SliceSszWriter.new()
+    dec_v.encode_into(mut w2, mut reenc)?
+    assert w2.written_len() == att_len
+    assert std.bytes.eq(reenc[0u64..att_len], buf[0u64..att_len])
+
+    // DepositData + Eth1Data zero-alloc
+    let dep: DepositData = DepositData {
+        pubkey: [0xAAu8; 48], withdrawal_credentials: r1, amount: 32_000_000_000u64, signature: [0xBBu8; 96],
+    }
+    let dep_root: [u8; 32] = dep.hash_tree_root()
+    let eth1: Eth1Data = Eth1Data { deposit_root: r1, deposit_count: 1024u64, block_hash: r2 }
+    let eth1_root: [u8; 32] = eth1.hash_tree_root()
+
+    hdr_root[0u64].to_u64() + att_root[0u64].to_u64() + dep_root[0u64].to_u64() + eth1_root[0u64].to_u64()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_error_paths() -> u64 {
+    let errs: u64 = 0u64
+    if (try decode_bool([2u8])).is_err() { errs += 1u64 }
+    if (try decode_u64([1u8, 2u8])).is_err() { errs += 1u64 }
+    if (try BitvectorView.decode([0x80u8], 4u64)).is_err() { errs += 1u64 }
+    if (try BitlistView.decode([0u8], 16u64)).is_err() { errs += 1u64 }
+    if (try validate_container_offsets(10u64, 20u64, [12u64])).is_err() { errs += 1u64 }
+    if (try validate_container_offsets(10u64, 20u64, [10u64, 8u64])).is_err() { errs += 1u64 }
+    if (try validate_union_selector([5u8], 2u8, true)).is_err() { errs += 1u64 }
+    if (try AttestationView.decode([0u8; 16])).is_err() { errs += 1u64 }
+    errs
+}
+
+test "budget_zero_alloc_wire_primitives_and_offsets" {
+    assert proof_zero_alloc_wire_primitives_and_offsets()? == 100u64
+}
+
+test "budget_zero_alloc_views_and_bitfields" {
+    assert proof_zero_alloc_views_and_bitfields()? > 0u64
+}
+
+test "budget_zero_alloc_merkle_hasher_streaming_depth_63" {
+    assert proof_zero_alloc_merkle_hasher_streaming_depth_63()? > 0u64
+}
+
+test "budget_zero_alloc_consensus_decode_htr_reencode" {
+    assert proof_zero_alloc_consensus_decode_htr_reencode()? > 0u64
+}
+
+test "budget_zero_alloc_error_paths" {
+    assert proof_zero_alloc_error_paths() == 8u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. `std.Tape` Property Tests
+// ---------------------------------------------------------------------------
+
+priv fn tape_u64_full(mut t: std.Tape) -> u64 {
+    let hi: u64 = t.pick(0x1_0000_0000u64)
+    let lo: u64 = t.pick(0x1_0000_0000u64)
+    (hi << 32u64) | lo
+}
+
+priv fn tape_root(mut t: std.Tape) -> Root {
+    let out: [u8; 32] = [0u8; 32]
+    std.bytes.store_u64_le_slice(mut out, 0u64, tape_u64_full(mut t))
+    std.bytes.store_u64_le_slice(mut out, 8u64, tape_u64_full(mut t))
+    std.bytes.store_u64_le_slice(mut out, 16u64, tape_u64_full(mut t))
+    std.bytes.store_u64_le_slice(mut out, 24u64, tape_u64_full(mut t))
+    Root.from_bytes(out)
+}
+
+test "property_primitives_wire_roundtrip_and_ord" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let b: bool = t.pick(2u64) == 1u64
+    let v8: u8 = t.pick(256u64).to_u8()
+    let v16: u16 = t.pick(65536u64).to_u16()
+    let v32: u32 = t.pick(0x1_0000_0000u64).to_u32()
+    let v64: u64 = tape_u64_full(mut t)
+    let v128: U128 = U128.from_le_limbs(tape_u64_full(mut t), tape_u64_full(mut t))
+    let v256: U256 = U256.from_le_limbs(
+        tape_u64_full(mut t),
+        tape_u64_full(mut t),
+        tape_u64_full(mut t),
+        tape_u64_full(mut t),
+    )
+
+    let buf: [u8; 64] = [0u8; 64]
+    let w: SliceSszWriter = SliceSszWriter.new()
+    w.write_bool(mut buf, b)?
+    w.write_u8(mut buf, v8)?
+    w.write_u16(mut buf, v16)?
+    w.write_u32(mut buf, v32)?
+    w.write_u64(mut buf, v64)?
+    w.write_u128(mut buf, v128)?
+    w.write_u256(mut buf, v256)?
+
+    let r: SszReader = SszReader.new(buf[0u64..w.written_len()])
+    assert r.read_bool()? == b
+    assert r.read_u8()? == v8
+    assert r.read_u16()? == v16
+    assert r.read_u32()? == v32
+    assert r.read_u64()? == v64
+    assert r.read_u128()? == v128
+    assert r.read_u256()? == v256
+    r.finish()?
+
+    // U256 LE/BE/hex round-trip
+    assert U256.from_be_bytes(v256.to_be_bytes()) == v256
+    assert U256.from_hex(v256.to_hex())? == v256
+}
+
+test "property_bitvector_and_bitlist_roundtrip_and_htr" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    // Bitvector with random bit_len 1..=300
+    let bv_len: u64 = t.pick(300u64) + 1u64
+    let bv: Bitvector = Bitvector.new(bv_len)?
+    let i: u64 = 0u64
+    while i < bv_len {
+        if t.pick(2u64) == 1u64 {
+            let _ = bv.set(i, true)
+        }
+        i += 1u64
+    }
+    let bv_wire: Vec<u8> = bv.to_ssz_bytes()
+    let bv_dec: Bitvector = Bitvector.from_ssz_bytes(bv_wire.view_of(), bv_len)?
+    assert bv_dec == bv
+    let bv_view: BitvectorView = BitvectorView.decode(bv_wire.view_of(), bv_len)?
+    assert std.bytes.eq(bv.hash_tree_root()?, bv_view.hash_tree_root()?)
+
+    // Bitlist with random max_len 0..=300 and bit_len 0..=max_len
+    let max_len: u64 = t.pick(301u64)
+    let bl_len: u64 = t.pick(max_len + 1u64)
+    let bl: Bitlist = Bitlist.new(max_len)
+    let j: u64 = 0u64
+    while j < bl_len {
+        bl.push(t.pick(2u64) == 1u64)?
+        j += 1u64
+    }
+    let bl_wire: Vec<u8> = bl.to_ssz_bytes()
+    let bl_dec: Bitlist = Bitlist.from_ssz_bytes(bl_wire.view_of(), max_len)?
+    assert bl_dec == bl
+    let bl_view: BitlistView = BitlistView.decode(bl_wire.view_of(), max_len)?
+    assert bl_view.len() == bl_len
+    assert std.bytes.eq(bl.hash_tree_root()?, bl_view.hash_tree_root()?)
+}
+
+test "property_merkle_hasher_streaming_equals_full_tree_reference" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let count: u64 = t.pick(33u64)
+    let extra: u64 = t.pick(33u64)
+    let limit: u64 = count + extra
+
+    let chunks: Vec<Root> = Vec.with_capacity(count)
+    let h: MerkleHasher = MerkleHasher.new()
+    let i: u64 = 0u64
+    while i < count {
+        let r: Root = tape_root(mut t)
+        chunks.push(r)
+        h.push_root(r)
+        i += 1u64
+    }
+
+    // Without limit
+    let r_stream_no_lim: [u8; 32] = h.finish()?
+    let r_ref_no_lim: [u8; 32] = merkleize_full_tree_ref(chunks.view_of(), .None)?
+    assert std.bytes.eq(r_stream_no_lim, r_ref_no_lim)
+
+    // With explicit limit >= count
+    let r_stream_lim: [u8; 32] = h.finish_with_limit(limit)?
+    let r_ref_lim: [u8; 32] = merkleize_full_tree_ref(chunks.view_of(), .Some(limit))?
+    assert std.bytes.eq(r_stream_lim, r_ref_lim)
+}
+
+test "property_merkle_packer_split_invariance" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let n: u64 = t.pick(200u64)
+    let raw: Vec<u8> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        raw.push(t.pick(256u64).to_u8())
+        i += 1u64
+    }
+    let sl: [u8] = raw.view_of()
+    let direct: [u8; 32] = merkleize_packed_bytes(sl, .Some(16u64))?
+
+    let p: MerklePacker = MerklePacker.new()
+    let at: u64 = 0u64
+    while at < n {
+        let step: u64 = t.pick(40u64) + 1u64
+        let end: u64 = if at + step > n { n } else { at + step }
+        p.push_bytes(sl[at..end])
+        at = end
+    }
+    let streamed: [u8; 32] = p.finish_with_limit(16u64)?
+    assert std.bytes.eq(direct, streamed)
+}
+
+test "property_merkle_branch_proof_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    // Build an 8-leaf binary tree (depth 3) and prove a random leaf index 0..8
+    let leaves: [Root; 8] = [
+        tape_root(mut t), tape_root(mut t), tape_root(mut t), tape_root(mut t),
+        tape_root(mut t), tape_root(mut t), tape_root(mut t), tape_root(mut t),
+    ]
+    let l1: [Root; 4] = [
+        Root.from_bytes(hash_nodes(leaves[0u64].bytes, leaves[1u64].bytes)),
+        Root.from_bytes(hash_nodes(leaves[2u64].bytes, leaves[3u64].bytes)),
+        Root.from_bytes(hash_nodes(leaves[4u64].bytes, leaves[5u64].bytes)),
+        Root.from_bytes(hash_nodes(leaves[6u64].bytes, leaves[7u64].bytes)),
+    ]
+    let l2: [Root; 2] = [
+        Root.from_bytes(hash_nodes(l1[0u64].bytes, l1[1u64].bytes)),
+        Root.from_bytes(hash_nodes(l1[2u64].bytes, l1[3u64].bytes)),
+    ]
+    let root: [u8; 32] = hash_nodes(l2[0u64].bytes, l2[1u64].bytes)
+
+    let idx: u64 = t.pick(8u64)
+    let branch: [Root; 3] = [
+        leaves[idx ^ 1u64],
+        l1[(idx >> 1u64) ^ 1u64],
+        l2[(idx >> 2u64) ^ 1u64],
+    ]
+    assert is_valid_merkle_branch(leaves[idx].bytes, branch, 3u64, idx, root)
+
+    // Flipping 1 bit in root invalidates proof
+    let bad_root: [u8; 32] = root
+    bad_root[idx & 31u64] = bad_root[idx & 31u64] ^ 0x80u8
+    assert !is_valid_merkle_branch(leaves[idx].bytes, branch, 3u64, idx, bad_root)
+}
+
+test "property_consensus_containers_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let hdr: BeaconBlockHeader = BeaconBlockHeader {
+        slot: tape_u64_full(mut t),
+        proposer_index: tape_u64_full(mut t),
+        parent_root: tape_root(mut t),
+        state_root: tape_root(mut t),
+        body_root: tape_root(mut t),
+    }
+    let hdr_bytes: Vec<u8> = hdr.to_ssz_bytes()
+    assert BeaconBlockHeader.decode(hdr_bytes.view_of())? == hdr
+
+    let bl_len: u64 = t.pick(128u64)
+    let bits: Bitlist = Bitlist.new(MAX_VALIDATORS_PER_COMMITTEE)
+    let i: u64 = 0u64
+    while i < bl_len {
+        bits.push(t.pick(2u64) == 1u64)?
+        i += 1u64
+    }
+    let att: Attestation = Attestation {
+        aggregation_bits: bits,
+        data: AttestationData {
+            slot: tape_u64_full(mut t),
+            index: t.pick(64u64),
+            beacon_block_root: tape_root(mut t),
+            source: Checkpoint { epoch: tape_u64_full(mut t), root: tape_root(mut t) },
+            target: Checkpoint { epoch: tape_u64_full(mut t), root: tape_root(mut t) },
+        },
+        signature: [t.pick(256u64).to_u8(); 96],
+    }
+    let att_wire: Vec<u8> = att.to_ssz_bytes()?
+    let att_dec: Attestation = Attestation.decode(att_wire.view_of())?
+    assert att_dec == att
+    let att_view: AttestationView = AttestationView.decode(att_wire.view_of())?
+    assert std.bytes.eq(att.hash_tree_root()?, att_view.hash_tree_root()?)
+}
+
+// ---------------------------------------------------------------------------
+// 3. Zero-Trap Fuzz Tests
+// ---------------------------------------------------------------------------
+
+test "fuzz_arbitrary_bytes_primitives_and_views_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let len: u64 = t.pick(80u64)
+    let raw: Vec<u8> = Vec.with_capacity(len)
+    let i: u64 = 0u64
+    while i < len {
+        raw.push(t.pick(256u64).to_u8())
+        i += 1u64
+    }
+    let sl: [u8] = raw.view_of()
+    let _ = try decode_bool(sl)
+    let _ = try decode_u8(sl)
+    let _ = try decode_u16(sl)
+    let _ = try decode_u32(sl)
+    let _ = try decode_u64(sl)
+    let _ = try decode_u128(sl)
+    let _ = try decode_u256(sl)
+    let _ = try decode_root(sl)
+    let _ = try BitvectorView.decode(sl, t.pick(64u64))
+    if (try BitlistView.decode(sl, 512u64)) is .Ok(bl) {
+        let _ = bl.hash_tree_root()?
+    }
+    if (try U64ListView.decode(sl, 16u64)) is .Ok(lv) {
+        let _ = lv.hash_tree_root()?
+    }
+    if (try VariableListView.decode_list(sl, 16u64)) is .Ok(vv) {
+        let idx: u64 = 0u64
+        while idx < vv.len() {
+            let _ = vv.element_bytes(idx)?
+            idx += 1u64
+        }
+    }
+    assert sl.len() == len
+}
+
+test "fuzz_arbitrary_bytes_consensus_decoders_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let len: u64 = t.pick(260u64)
+    let raw: Vec<u8> = Vec.with_capacity(len)
+    let i: u64 = 0u64
+    while i < len {
+        raw.push(t.pick(256u64).to_u8())
+        i += 1u64
+    }
+    let sl: [u8] = raw.view_of()
+    if (try Checkpoint.decode(sl)) is .Ok(v) {
+        let _ = v.hash_tree_root()
+    }
+    if (try BeaconBlockHeader.decode(sl)) is .Ok(v) {
+        let _ = v.hash_tree_root()
+    }
+    if (try AttestationData.decode(sl)) is .Ok(v) {
+        let _ = v.hash_tree_root()
+    }
+    if (try Eth1Data.decode(sl)) is .Ok(v) {
+        let _ = v.hash_tree_root()
+    }
+    if (try DepositData.decode(sl)) is .Ok(v) {
+        let _ = v.hash_tree_root()
+    }
+    if (try DepositChunk.decode(sl)) is .Ok(v) {
+        let _ = v.hash_tree_root()
+    }
+    if (try AttestationView.decode(sl)) is .Ok(v) {
+        let _ = v.hash_tree_root()?
+    }
+    assert sl.len() == len
+}
+
+test "fuzz_mutated_valid_attestation_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let bits: Bitlist = Bitlist.from_ssz_bytes([0x55u8, 0xAAu8, 0x0Du8], MAX_VALIDATORS_PER_COMMITTEE)?
+    let att: Attestation = Attestation {
+        aggregation_bits: bits,
+        data: AttestationData.zero(),
+        signature: [0x11u8; 96],
+    }
+    let wire: Vec<u8> = att.to_ssz_bytes()?
+    let n: u64 = wire.len()
+    // Mutate one byte and slice to random length
+    let pos: u64 = t.pick(n)
+    wire[pos] = t.pick(256u64).to_u8()
+    let cut: u64 = t.pick(n + 1u64)
+    let sub: [u8] = wire.view_of()[0u64..cut]
+    if (try AttestationView.decode(sub)) is .Ok(v) {
+        let out: [u8; 300] = [0u8; 300]
+        let sw: SliceSszWriter = SliceSszWriter.new()
+        v.encode_into(mut sw, mut out)?
+        assert sw.written_len() == cut
+        assert std.bytes.eq(out[0u64..cut], sub)
+    }
+    assert cut <= n
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_large_packed_and_small_arity() -> u64 fails { SszError } {
+    let data: [u8; 512] = [0x3Cu8; 512]
+    let r_small: [u8; 32] = merkleize_packed_bytes(data, .Some(16u64))?
+    let r_mix: [u8; 32] = merkleize_8(
+        r_small,
+        hash_tree_root_u8(1u8),
+        hash_tree_root_u16(2u16),
+        hash_tree_root_u32(3u32),
+        hash_tree_root_u64(4u64),
+        hash_tree_root_u128(U128.from_u64(5u64)),
+        hash_tree_root_u256(U256.from_u64(6u64)),
+        hash_tree_root_bool(true),
+    )
+    r_mix[0u64].to_u64() + r_mix[31u64].to_u64()
+}
+
+test "budget_zero_alloc_large_packed_and_small_arity" {
+    assert proof_zero_alloc_large_packed_and_small_arity()? < 512u64
+}
+
+test "fuzz_mutated_container_offsets_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let total_len: u64 = t.pick(256u64)
+    let fixed_len: u64 = t.pick(128u64)
+    let n_offs: u64 = t.pick(8u64)
+    let offs: Vec<u64> = Vec.with_capacity(n_offs)
+    let i: u64 = 0u64
+    while i < n_offs {
+        offs.push(t.pick(300u64))
+        i += 1u64
+    }
+    let res: Result<(), SszError> = try validate_container_offsets(fixed_len, total_len, offs.view_of())
+    if res.is_ok() {
+        if n_offs == 0u64 {
+            assert total_len == fixed_len
+        } else {
+            assert offs[0u64] == fixed_len && offs[n_offs - 1u64] <= total_len
+        }
+    }
+    assert offs.len() == n_offs
+}
+
+test "property_u128_u256_checked_arithmetic_laws" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let a128: U128 = U128.from_le_limbs(tape_u64_full(mut t), tape_u64_full(mut t))
+    let b128: U128 = U128.from_le_limbs(tape_u64_full(mut t), tape_u64_full(mut t))
+    assert a128.checked_sub(a128) == .Some(U128.zero())
+    assert a128.checked_add(U128.zero()) == .Some(a128)
+    if a128.checked_add(b128) is .Some(s128) {
+        assert s128.checked_sub(b128) == .Some(a128)
+        assert s128.checked_sub(a128) == .Some(b128)
+        assert s128 >= a128 && s128 >= b128
+    }
+
+    let a256: U256 = U256.from_le_limbs(
+        tape_u64_full(mut t), tape_u64_full(mut t), tape_u64_full(mut t), tape_u64_full(mut t),
+    )
+    let b256: U256 = U256.from_le_limbs(
+        tape_u64_full(mut t), tape_u64_full(mut t), tape_u64_full(mut t), tape_u64_full(mut t),
+    )
+    assert a256.checked_sub(a256) == .Some(U256.zero())
+    assert a256.checked_add(U256.zero()) == .Some(a256)
+    if a256.checked_add(b256) is .Some(s256) {
+        assert s256.checked_sub(b256) == .Some(a256)
+        assert s256.checked_sub(a256) == .Some(b256)
+        assert s256 >= a256 && s256 >= b256
+    }
+}
+
+test "property_bitlist_push_pop_preserves_wire_and_root" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let max_bits: u64 = t.pick(260u64) + 1u64
+    let bl: Bitlist = Bitlist.new(max_bits)
+    let steps: u64 = t.pick(64u64)
+    let i: u64 = 0u64
+    while i < steps {
+        if t.pick(3u64) == 0u64 && !bl.is_empty() {
+            let _ = bl.pop()
+        } else if bl.len() < max_bits {
+            bl.push(t.pick(2u64) == 1u64)?
+        }
+        i += 1u64
+    }
+    let wire: Vec<u8> = bl.to_ssz_bytes()
+    assert wire.len() == bl.encoded_len()
+    let view: BitlistView = BitlistView.decode(wire.view_of(), max_bits)?
+    assert view.len() == bl.len()
+    assert std.bytes.eq(bl.hash_tree_root()?, view.hash_tree_root()?)
+}

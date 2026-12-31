@@ -1,0 +1,18 @@
+/// Pure Blood zero-allocation Ethereum Consensus Simple Serialize (SSZ) wire
+/// encoder/decoder and streaming SHA-256 Merkleization (`hash_tree_root`)
+/// library with full semantic parity against `ssz_rs 0.9.0` and the Ethereum
+/// Consensus SSZ Specification (`U128`, `U256`, `Root`, `SszReader`,
+/// `SliceSszWriter`, `SszWriter`, `ZERO_HASHES`, `O(log N)` stack streaming
+/// `MerkleHasher` / `MerklePacker`, `mix_in_length`, `mix_in_selector`,
+/// `is_valid_merkle_branch`, `Bitvector`, `Bitlist`, `BitvectorView`,
+/// `BitlistView`, `U64ListView`, `VariableListView`, `Checkpoint`,
+/// `BeaconBlockHeader`, `AttestationData`, `Eth1Data`, `DepositData`,
+/// `DepositChunk`, `Attestation`, `AttestationView`).
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "eth_ssz"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

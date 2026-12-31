@@ -1,0 +1,666 @@
+/// Core Ethereum Consensus SSZ constants, zero-allocation error types,
+/// canonical little-endian `U128`, `U256`, `Root` (`[u8; 32]`), and fast
+/// fixed-chunk copy/hex primitives for `eth_ssz`.
+namespace eth_ssz
+
+// ---------------------------------------------------------------------------
+// Ethereum Consensus SSZ Specification Constants
+// ---------------------------------------------------------------------------
+
+/// Number of bytes per Merkleization chunk (`32`).
+pub const BYTES_PER_CHUNK: u64 = 32u64
+
+/// Number of bits per Merkleization chunk (`256`).
+pub const BITS_PER_CHUNK: u64 = 256u64
+
+/// Number of bytes per variable-length offset (`4`, little-endian `u32`).
+pub const BYTES_PER_LENGTH_OFFSET: u64 = 4u64
+
+/// Number of bits per byte (`8`).
+pub const BITS_PER_BYTE: u64 = 8u64
+
+/// Maximum Merkle tree depth precomputed in `ZERO_HASHES` (`64`, depths `0..=63`).
+pub const MAX_MERKLE_DEPTH: u64 = 64u64
+
+/// Maximum number of variants allowed in an SSZ Union (`127`).
+pub const MAX_UNION_VARIANTS: u64 = 127u64
+
+/// Exclusive upper bound on any SSZ encoded byte length (`2^32`).
+pub const MAX_ENCODED_LENGTH: u64 = 0x1_0000_0000u64
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation Typed SSZ Errors
+// ---------------------------------------------------------------------------
+
+/// Canonical SSZ wire serialization, deserialization, and Merkleization errors.
+///
+/// `@derive(Copy, Eq, Hash, Show)` with zero heap allocations on all error paths.
+@derive(Copy, Eq, Hash, Show)
+pub enum SszError {
+    /// Non-canonical boolean byte (`!= 0x00 && != 0x01`).
+    InvalidBool { byte: u8, at: u64 }
+    /// Input ended before the expected byte count was read.
+    UnexpectedEof { provided: u64, expected: u64 }
+    /// Unconsumed trailing bytes remained after decoding a complete SSZ value.
+    TrailingBytes { provided: u64, expected: u64 }
+    /// Container or variable-list offset violated canonical framing rules
+    /// (e.g. first offset != fixed part size, offset > length, or offset % 4 != 0).
+    InvalidOffset { offset: u64, expected: u64 }
+    /// Consecutive variable-field offsets were not monotonically non-decreasing.
+    OutOfOrderOffset { prev: u64, next: u64 }
+    /// `Bitlist` encoding was empty or ended with `0x00` (missing sentinel `1` bit).
+    MissingSentinelBit
+    /// `Bitvector` encoding had non-zero padding bits above `bit_len % 8`.
+    NonZeroPaddingBits { byte: u8 }
+    /// `List`, `Bitlist`, or Merkle chunk count exceeded its static upper bound.
+    ExceedsMaxLength { provided: u64, max: u64 }
+    /// `Vector` or `Bitvector` length did not exactly match its fixed bound `N`.
+    ExactLengthMismatch { provided: u64, required: u64 }
+    /// Illegal zero bound (`N == 0`) for `Vector<T, N>` or `Bitvector<N>`.
+    InvalidBound { bound: u64 }
+    /// `Union` selector byte was out of range (`>= variant_count` or `> 127`).
+    InvalidUnionSelector { selector: u8, max_variants: u8 }
+    /// Caller-provided destination slice in `SliceSszWriter` was too small.
+    BufferTooSmall { needed: u64, available: u64 }
+    /// Encoded payload length met or exceeded `2^32` bytes.
+    MaxEncodedLengthReached { length: u64 }
+    /// Requested Merkle tree depth exceeded supported maximum (`63`).
+    DepthOverflow { depth: u64 }
+    /// Hex string had invalid length or non-hex ASCII character.
+    InvalidHex { at: u64 }
+}
+
+/// Human-readable description of an [[SszError]].
+pub fn SszError.to_str(err: SszError) -> str {
+    match err {
+        .InvalidBool { byte, at } => "invalid SSZ bool byte ${byte} at offset ${at}",
+        .UnexpectedEof { provided, expected } => "unexpected EOF: provided ${provided} bytes, expected ${expected}",
+        .TrailingBytes { provided, expected } => "trailing bytes: provided ${provided} bytes, expected ${expected}",
+        .InvalidOffset { offset, expected } => "invalid SSZ offset ${offset} (expected ${expected})",
+        .OutOfOrderOffset { prev, next } => "out-of-order SSZ offset: ${next} < ${prev}",
+        .MissingSentinelBit => "bitlist encoding missing terminating sentinel bit",
+        .NonZeroPaddingBits { byte } => "bitvector has non-zero padding bits in final byte ${byte}",
+        .ExceedsMaxLength { provided, max } => "length ${provided} exceeds maximum bound ${max}",
+        .ExactLengthMismatch { provided, required } => "length ${provided} does not match required bound ${required}",
+        .InvalidBound { bound } => "invalid SSZ bound ${bound}",
+        .InvalidUnionSelector { selector, max_variants } => "invalid SSZ union selector ${selector} (max variants ${max_variants})",
+        .BufferTooSmall { needed, available } => "destination buffer too small: needed ${needed}, available ${available}",
+        .MaxEncodedLengthReached { length } => "SSZ encoded length ${length} reaches or exceeds 2^32",
+        .DepthOverflow { depth } => "Merkle tree depth ${depth} exceeds maximum depth 63",
+        .InvalidHex { at } => "invalid hex encoding at byte ${at}",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fast Zero-Alloc Byte Copy & Hex Helpers
+// ---------------------------------------------------------------------------
+
+/// Copies `src` into `dst[dst_at..dst_at + src.len()]` using wide 32B/16B/8B/4B operations.
+@inline
+pub fn copy_bytes_into(mut dst: [u8], dst_at: u64, src: [u8])
+    requires dst_at <= dst.len() && src.len() <= dst.len() - dst_at
+{
+    let n: u64 = src.len()
+    let i: u64 = 0u64
+    if n >= 32u64 {
+        let lim32: u64 = n - 32u64
+        while i <= lim32 {
+            std.simd.u8x32.store(std.simd.u8x32.load(src, i), mut dst, dst_at + i)
+            i += 32u64
+        }
+    }
+    if n - i >= 16u64 {
+        std.simd.u8x16.store(std.simd.u8x16.load(src, i), mut dst, dst_at + i)
+        i += 16u64
+    }
+    if n - i >= 8u64 {
+        std.bytes.store_u64_le_slice(mut dst, dst_at + i, std.bytes.load_u64_le(src, i))
+        i += 8u64
+    }
+    if n - i >= 4u64 {
+        std.bytes.store_u32_le_slice(mut dst, dst_at + i, std.bytes.load_u32_le(src, i))
+        i += 4u64
+    }
+    while i < n {
+        dst[dst_at + i] = src[i]
+        i += 1u64
+    }
+}
+
+/// Copies exactly 32 bytes from `src[at..at + 32]` into a new `[u8; 32]` array.
+@inline(always)
+pub fn load_chunk_32(src: [u8], at: u64) -> [u8; 32]
+    requires at <= src.len() && src.len() - at >= 32u64
+{
+    let out: [u8; 32] = [0u8; 32]
+    std.simd.u8x32.store(std.simd.u8x32.load(src, at), mut out, 0u64)
+    out
+}
+
+/// Stores a 32-byte chunk into `dst[at..at + 32]` in one 256-bit SIMD store.
+@inline(always)
+pub fn store_chunk_32(mut dst: [u8], at: u64, chunk: [u8; 32])
+    requires at <= dst.len() && dst.len() - at >= 32u64
+{
+    std.simd.u8x32.store(std.simd.u8x32.load(chunk, 0u64), mut dst, at)
+}
+
+/// Copies exactly 48 bytes from `src[at..at + 48]` into a new `[u8; 48]` array.
+@inline(always)
+pub fn load_bytes_48(src: [u8], at: u64) -> [u8; 48]
+    requires at <= src.len() && src.len() - at >= 48u64
+{
+    let out: [u8; 48] = [0u8; 48]
+    std.simd.u8x32.store(std.simd.u8x32.load(src, at), mut out, 0u64)
+    std.simd.u8x16.store(std.simd.u8x16.load(src, at + 32u64), mut out, 32u64)
+    out
+}
+
+/// Stores 48 bytes into `dst[at..at + 48]`.
+@inline(always)
+pub fn store_bytes_48(mut dst: [u8], at: u64, src: [u8; 48])
+    requires at <= dst.len() && dst.len() - at >= 48u64
+{
+    std.simd.u8x32.store(std.simd.u8x32.load(src, 0u64), mut dst, at)
+    std.simd.u8x16.store(std.simd.u8x16.load(src, 32u64), mut dst, at + 32u64)
+}
+
+/// Copies exactly 96 bytes from `src[at..at + 96]` into a new `[u8; 96]` array.
+@inline(always)
+pub fn load_bytes_96(src: [u8], at: u64) -> [u8; 96]
+    requires at <= src.len() && src.len() - at >= 96u64
+{
+    let out: [u8; 96] = [0u8; 96]
+    std.simd.u8x32.store(std.simd.u8x32.load(src, at), mut out, 0u64)
+    std.simd.u8x32.store(std.simd.u8x32.load(src, at + 32u64), mut out, 32u64)
+    std.simd.u8x32.store(std.simd.u8x32.load(src, at + 64u64), mut out, 64u64)
+    out
+}
+
+/// Stores 96 bytes into `dst[at..at + 96]`.
+@inline(always)
+pub fn store_bytes_96(mut dst: [u8], at: u64, src: [u8; 96])
+    requires at <= dst.len() && dst.len() - at >= 96u64
+{
+    std.simd.u8x32.store(std.simd.u8x32.load(src, 0u64), mut dst, at)
+    std.simd.u8x32.store(std.simd.u8x32.load(src, 32u64), mut dst, at + 32u64)
+    std.simd.u8x32.store(std.simd.u8x32.load(src, 64u64), mut dst, at + 64u64)
+}
+
+@inline(always)
+priv fn hex_nibble(b: u8) -> u8 {
+    if b >= 0x30u8 && b <= 0x39u8 {
+        b - 0x30u8
+    } else if b >= 0x61u8 && b <= 0x66u8 {
+        b - 0x61u8 + 10u8
+    } else if b >= 0x41u8 && b <= 0x46u8 {
+        b - 0x41u8 + 10u8
+    } else {
+        0xFFu8
+    }
+}
+
+priv const HEX_CHARS: [u8; 16] = [
+    0x30u8, 0x31u8, 0x32u8, 0x33u8, 0x34u8, 0x35u8, 0x36u8, 0x37u8,
+    0x38u8, 0x39u8, 0x61u8, 0x62u8, 0x63u8, 0x64u8, 0x65u8, 0x66u8,
+]
+
+/// Formats a byte slice as lowercase hex with `"0x"` prefix.
+pub fn bytes_to_hex(data: [u8]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2u64 + data.len() * 2u64)
+    out.push_byte(0x30u8)
+    out.push_byte(0x78u8)
+    let i: u64 = 0u64
+    let n: u64 = data.len()
+    while i < n {
+        let b: u8 = data[i]
+        out.push_byte(HEX_CHARS[(b >> 4u8).to_u64()])
+        out.push_byte(HEX_CHARS[(b & 0x0Fu8).to_u64()])
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+/// Decodes a hex string (with optional `"0x"` / `"0X"` prefix) into an exact 32-byte array.
+pub fn parse_hex_32(hex: str) -> [u8; 32] fails { SszError } {
+    let n: u64 = hex.len()
+    let start: u64 = 0u64
+    if n >= 2u64 && hex.byte(0u64) == 0x30u8 && (hex.byte(1u64) == 0x78u8 || hex.byte(1u64) == 0x58u8) {
+        start = 2u64
+    }
+    if n - start != 64u64 {
+        fail .InvalidHex { at: n }
+    }
+    let out: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        let hi: u8 = hex_nibble(hex.byte(start + i * 2u64))
+        if hi == 0xFFu8 {
+            fail .InvalidHex { at: start + i * 2u64 }
+        }
+        let lo: u8 = hex_nibble(hex.byte(start + i * 2u64 + 1u64))
+        if lo == 0xFFu8 {
+            fail .InvalidHex { at: start + i * 2u64 + 1u64 }
+        }
+        out[i] = (hi << 4u8) | lo
+        i += 1u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// `Root` (32-Byte SSZ Merkle Node / Bytes32)
+// ---------------------------------------------------------------------------
+
+/// A 32-byte SSZ Merkle tree node / `Bytes32` (`Root = [u8; 32]`), matching
+/// `ssz_rs::Node` and Ethereum Consensus `Root`.
+@derive(Copy, Eq, Hash, Show)
+pub struct Root {
+    pub bytes: [u8; 32]
+}
+
+/// Returns the all-zero 32-byte root.
+@inline(always)
+pub fn Root.zero() -> Root {
+    Root { bytes: [0u8; 32] }
+}
+
+/// Wraps a `[u8; 32]` array as a [[Root]].
+@inline(always)
+pub fn Root.from_bytes(bytes: [u8; 32]) -> Root {
+    Root { bytes }
+}
+
+/// Decodes a [[Root]] from an exact 32-byte slice.
+@inline
+pub fn Root.from_slice(data: [u8]) -> Root fails { SszError } {
+    let n: u64 = data.len()
+    if n < 32u64 {
+        fail .UnexpectedEof { provided: n, expected: 32u64 }
+    }
+    if n > 32u64 {
+        fail .TrailingBytes { provided: n, expected: 32u64 }
+    }
+    Root { bytes: load_chunk_32(data, 0u64) }
+}
+
+/// Parses a 64-hex-digit string (optional `"0x"` prefix) into a [[Root]].
+pub fn Root.from_hex(hex: str) -> Root fails { SszError } {
+    Root { bytes: parse_hex_32(hex)? }
+}
+
+/// Returns the underlying 32-byte array by copy.
+@inline(always)
+pub fn Root.to_bytes(r: Root) -> [u8; 32] {
+    r.bytes
+}
+
+/// Returns `true` if all 32 bytes of `r` are zero.
+@inline
+pub fn Root.is_zero(r: Root) -> bool {
+    let w0: u64 = std.bytes.load_u64_le(r.bytes, 0u64)
+    let w1: u64 = std.bytes.load_u64_le(r.bytes, 8u64)
+    let w2: u64 = std.bytes.load_u64_le(r.bytes, 16u64)
+    let w3: u64 = std.bytes.load_u64_le(r.bytes, 24u64)
+    (w0 | w1 | w2 | w3) == 0u64
+}
+
+/// Formats `r` as `"0x..."` lowercase hex.
+pub fn Root.to_hex(r: Root) -> str {
+    bytes_to_hex(r.bytes)
+}
+
+/// Lexicographical comparison of two [[Root]] values.
+pub fn Root.cmp(a: Root, b: Root) -> Ordering {
+    let i: u64 = 0u64
+    while i < 32u64 {
+        let ab: u8 = a.bytes[i]
+        let bb: u8 = b.bytes[i]
+        if ab < bb {
+            return Ordering.Less
+        }
+        if ab > bb {
+            return Ordering.Greater
+        }
+        i += 1u64
+    }
+    Ordering.Equal
+}
+
+/// SSZ `hash_tree_root` of a 32-byte `Root` is the root itself.
+@inline(always)
+pub fn Root.hash_tree_root(r: Root) -> [u8; 32] {
+    r.bytes
+}
+
+// ---------------------------------------------------------------------------
+// `U128` (Canonical Little-Endian 128-bit Unsigned Integer)
+// ---------------------------------------------------------------------------
+
+/// Canonical SSZ unsigned 128-bit integer (`uint128`).
+///
+/// Fields are ordered most-significant limb first (`hi`, then `lo`) so derived
+/// `Ord` matches exact unsigned numerical ordering.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct U128 {
+    pub hi: u64
+    pub lo: u64
+}
+
+/// Returns `U128(0)`.
+@inline(always)
+pub fn U128.zero() -> U128 {
+    U128 { hi: 0u64, lo: 0u64 }
+}
+
+/// Returns `U128(1)`.
+@inline(always)
+pub fn U128.one() -> U128 {
+    U128 { hi: 0u64, lo: 1u64 }
+}
+
+/// Returns `2^128 - 1`.
+@inline(always)
+pub fn U128.max_value() -> U128 {
+    U128 { hi: std.u64.MAX, lo: std.u64.MAX }
+}
+
+/// Constructs a `U128` from a `u64`.
+@inline(always)
+pub fn U128.from_u64(v: u64) -> U128 {
+    U128 { hi: 0u64, lo: v }
+}
+
+/// Constructs a `U128` from little-endian 64-bit limbs (`lo` = bits 0..64, `hi` = bits 64..128).
+@inline(always)
+pub fn U128.from_le_limbs(lo: u64, hi: u64) -> U128 {
+    U128 { hi, lo }
+}
+
+/// Constructs a `U128` from 16 little-endian bytes.
+@inline(always)
+pub fn U128.from_le_bytes(b: [u8; 16]) -> U128 {
+    U128 {
+        hi: std.bytes.load_u64_le(b, 8u64),
+        lo: std.bytes.load_u64_le(b, 0u64),
+    }
+}
+
+/// Decodes a `U128` from an exact 16-byte little-endian SSZ slice.
+@inline
+pub fn U128.from_le_slice(data: [u8]) -> U128 fails { SszError } {
+    let n: u64 = data.len()
+    if n < 16u64 {
+        fail .UnexpectedEof { provided: n, expected: 16u64 }
+    }
+    if n > 16u64 {
+        fail .TrailingBytes { provided: n, expected: 16u64 }
+    }
+    U128 {
+        hi: std.bytes.load_u64_le(data, 8u64),
+        lo: std.bytes.load_u64_le(data, 0u64),
+    }
+}
+
+/// Encodes `v` into 16 little-endian bytes.
+@inline(always)
+pub fn U128.to_le_bytes(v: U128) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    std.bytes.store_u64_le_slice(mut out, 0u64, v.lo)
+    std.bytes.store_u64_le_slice(mut out, 8u64, v.hi)
+    out
+}
+
+/// Writes `v` in little-endian order into `dst[at..at + 16]`.
+@inline(always)
+pub fn U128.write_le(v: U128, mut dst: [u8], at: u64)
+    requires at <= dst.len() && dst.len() - at >= 16u64
+{
+    std.bytes.store_u64_le_slice(mut dst, at, v.lo)
+    std.bytes.store_u64_le_slice(mut dst, at + 8u64, v.hi)
+}
+
+/// Returns `true` if `v == 0`.
+@inline(always)
+pub fn U128.is_zero(v: U128) -> bool {
+    (v.hi | v.lo) == 0u64
+}
+
+/// Checked addition returning `.None` on overflow.
+@inline
+pub fn U128.checked_add(a: U128, b: U128) -> Option<U128> {
+    let (lo, c0): (u64, u64) = std.u64.add_carry(a.lo, b.lo, 0u64)
+    let (hi, c1): (u64, u64) = std.u64.add_carry(a.hi, b.hi, c0)
+    if c1 != 0u64 { .None } else { .Some(U128 { hi, lo }) }
+}
+
+/// Checked subtraction returning `.None` on underflow.
+@inline
+pub fn U128.checked_sub(a: U128, b: U128) -> Option<U128> {
+    let (lo, b0): (u64, u64) = std.u64.sub_borrow(a.lo, b.lo, 0u64)
+    let (hi, b1): (u64, u64) = std.u64.sub_borrow(a.hi, b.hi, b0)
+    if b1 != 0u64 { .None } else { .Some(U128 { hi, lo }) }
+}
+
+/// SSZ `hash_tree_root` of `U128`: 16 little-endian bytes right-padded with 16 zero bytes.
+@inline(always)
+pub fn U128.hash_tree_root(v: U128) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    std.bytes.store_u64_le_slice(mut out, 0u64, v.lo)
+    std.bytes.store_u64_le_slice(mut out, 8u64, v.hi)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// `U256` (Canonical Little-Endian 256-bit Unsigned Integer)
+// ---------------------------------------------------------------------------
+
+/// Canonical SSZ unsigned 256-bit integer (`uint256`).
+///
+/// Fields are ordered most-significant limb first (`w3`, `w2`, `w1`, `w0`) so
+/// derived `Ord` matches exact unsigned numerical ordering while SSZ wire
+/// encoding writes `w0 || w1 || w2 || w3` in canonical little-endian order.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct U256 {
+    pub w3: u64
+    pub w2: u64
+    pub w1: u64
+    pub w0: u64
+}
+
+/// Returns `U256(0)`.
+@inline(always)
+pub fn U256.zero() -> U256 {
+    U256 { w3: 0u64, w2: 0u64, w1: 0u64, w0: 0u64 }
+}
+
+/// Returns `U256(1)`.
+@inline(always)
+pub fn U256.one() -> U256 {
+    U256 { w3: 0u64, w2: 0u64, w1: 0u64, w0: 1u64 }
+}
+
+/// Returns `2^256 - 1`.
+@inline(always)
+pub fn U256.max_value() -> U256 {
+    U256 { w3: std.u64.MAX, w2: std.u64.MAX, w1: std.u64.MAX, w0: std.u64.MAX }
+}
+
+/// Constructs a `U256` from a `u64`.
+@inline(always)
+pub fn U256.from_u64(v: u64) -> U256 {
+    U256 { w3: 0u64, w2: 0u64, w1: 0u64, w0: v }
+}
+
+/// Constructs a `U256` from a [[U128]].
+@inline(always)
+pub fn U256.from_u128(v: U128) -> U256 {
+    U256 { w3: 0u64, w2: 0u64, w1: v.hi, w0: v.lo }
+}
+
+/// Constructs a `U256` from little-endian 64-bit limbs (`w0` least significant .. `w3` most).
+@inline(always)
+pub fn U256.from_le_limbs(w0: u64, w1: u64, w2: u64, w3: u64) -> U256 {
+    U256 { w3, w2, w1, w0 }
+}
+
+/// Constructs a `U256` from 32 little-endian bytes.
+@inline(always)
+pub fn U256.from_le_bytes(b: [u8; 32]) -> U256 {
+    U256 {
+        w3: std.bytes.load_u64_le(b, 24u64),
+        w2: std.bytes.load_u64_le(b, 16u64),
+        w1: std.bytes.load_u64_le(b, 8u64),
+        w0: std.bytes.load_u64_le(b, 0u64),
+    }
+}
+
+/// Decodes a `U256` from an exact 32-byte little-endian SSZ slice.
+@inline
+pub fn U256.from_le_slice(data: [u8]) -> U256 fails { SszError } {
+    let n: u64 = data.len()
+    if n < 32u64 {
+        fail .UnexpectedEof { provided: n, expected: 32u64 }
+    }
+    if n > 32u64 {
+        fail .TrailingBytes { provided: n, expected: 32u64 }
+    }
+    U256 {
+        w3: std.bytes.load_u64_le(data, 24u64),
+        w2: std.bytes.load_u64_le(data, 16u64),
+        w1: std.bytes.load_u64_le(data, 8u64),
+        w0: std.bytes.load_u64_le(data, 0u64),
+    }
+}
+
+/// Constructs a `U256` from 32 big-endian bytes.
+@inline(always)
+pub fn U256.from_be_bytes(b: [u8; 32]) -> U256 {
+    U256 {
+        w3: std.bytes.load_u64_be(b, 0u64),
+        w2: std.bytes.load_u64_be(b, 8u64),
+        w1: std.bytes.load_u64_be(b, 16u64),
+        w0: std.bytes.load_u64_be(b, 24u64),
+    }
+}
+
+/// Parses a big-endian hexadecimal string (optional `"0x"` prefix, `1..=64` hex digits) into a `U256`.
+pub fn U256.from_hex(hex: str) -> U256 fails { SszError } {
+    let n: u64 = hex.len()
+    let start: u64 = 0u64
+    if n >= 2u64 && hex.byte(0u64) == 0x30u8 && (hex.byte(1u64) == 0x78u8 || hex.byte(1u64) == 0x58u8) {
+        start = 2u64
+    }
+    let digits: u64 = n - start
+    if digits == 0u64 || digits > 64u64 {
+        fail .InvalidHex { at: start }
+    }
+    let be: [u8; 32] = [0u8; 32]
+    let pos: u64 = n
+    let byte_idx: u64 = 32u64
+    while pos > start {
+        byte_idx -= 1u64
+        let lo: u8 = hex_nibble(hex.byte(pos - 1u64))
+        if lo == 0xFFu8 {
+            fail .InvalidHex { at: pos - 1u64 }
+        }
+        pos -= 1u64
+        let hi: u8 = 0u8
+        if pos > start {
+            hi = hex_nibble(hex.byte(pos - 1u64))
+            if hi == 0xFFu8 {
+                fail .InvalidHex { at: pos - 1u64 }
+            }
+            pos -= 1u64
+        }
+        be[byte_idx] = (hi << 4u8) | lo
+    }
+    U256.from_be_bytes(be)
+}
+
+/// Encodes `v` into 32 canonical little-endian bytes.
+@inline(always)
+pub fn U256.to_le_bytes(v: U256) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    std.bytes.store_u64_le_slice(mut out, 0u64, v.w0)
+    std.bytes.store_u64_le_slice(mut out, 8u64, v.w1)
+    std.bytes.store_u64_le_slice(mut out, 16u64, v.w2)
+    std.bytes.store_u64_le_slice(mut out, 24u64, v.w3)
+    out
+}
+
+/// Encodes `v` into 32 big-endian bytes.
+@inline(always)
+pub fn U256.to_be_bytes(v: U256) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    std.bytes.store_u64_be_slice(mut out, 0u64, v.w3)
+    std.bytes.store_u64_be_slice(mut out, 8u64, v.w2)
+    std.bytes.store_u64_be_slice(mut out, 16u64, v.w1)
+    std.bytes.store_u64_be_slice(mut out, 24u64, v.w0)
+    out
+}
+
+/// Writes `v` in little-endian order into `dst[at..at + 32]`.
+@inline(always)
+pub fn U256.write_le(v: U256, mut dst: [u8], at: u64)
+    requires at <= dst.len() && dst.len() - at >= 32u64
+{
+    std.bytes.store_u64_le_slice(mut dst, at, v.w0)
+    std.bytes.store_u64_le_slice(mut dst, at + 8u64, v.w1)
+    std.bytes.store_u64_le_slice(mut dst, at + 16u64, v.w2)
+    std.bytes.store_u64_le_slice(mut dst, at + 24u64, v.w3)
+}
+
+/// Returns `true` if `v == 0`.
+@inline(always)
+pub fn U256.is_zero(v: U256) -> bool {
+    (v.w0 | v.w1 | v.w2 | v.w3) == 0u64
+}
+
+/// Returns bit `idx` (`0` = least significant bit, `255` = most significant bit).
+@inline
+pub fn U256.bit(v: U256, idx: u64) -> bool {
+    if idx >= 256u64 {
+        return false
+    }
+    let limb: u64 = idx >> 6u64
+    let shift: u64 = idx & 63u64
+    let word: u64 = match limb {
+        0u64 => v.w0,
+        1u64 => v.w1,
+        2u64 => v.w2,
+        _ => v.w3,
+    }
+    ((word >> shift) & 1u64) != 0u64
+}
+
+/// Checked addition returning `.None` on overflow.
+@inline
+pub fn U256.checked_add(a: U256, b: U256) -> Option<U256> {
+    let (w0, c0): (u64, u64) = std.u64.add_carry(a.w0, b.w0, 0u64)
+    let (w1, c1): (u64, u64) = std.u64.add_carry(a.w1, b.w1, c0)
+    let (w2, c2): (u64, u64) = std.u64.add_carry(a.w2, b.w2, c1)
+    let (w3, c3): (u64, u64) = std.u64.add_carry(a.w3, b.w3, c2)
+    if c3 != 0u64 { .None } else { .Some(U256 { w3, w2, w1, w0 }) }
+}
+
+/// Checked subtraction returning `.None` on underflow.
+@inline
+pub fn U256.checked_sub(a: U256, b: U256) -> Option<U256> {
+    let (w0, b0): (u64, u64) = std.u64.sub_borrow(a.w0, b.w0, 0u64)
+    let (w1, b1): (u64, u64) = std.u64.sub_borrow(a.w1, b.w1, b0)
+    let (w2, b2): (u64, u64) = std.u64.sub_borrow(a.w2, b.w2, b1)
+    let (w3, b3): (u64, u64) = std.u64.sub_borrow(a.w3, b.w3, b2)
+    if b3 != 0u64 { .None } else { .Some(U256 { w3, w2, w1, w0 }) }
+}
+
+/// SSZ `hash_tree_root` of `U256`: its exact 32 little-endian bytes.
+@inline(always)
+pub fn U256.hash_tree_root(v: U256) -> [u8; 32] {
+    v.to_le_bytes()
+}
+
+/// Formats `v` as fixed-width `"0x"` + 64-digit big-endian lowercase hex.
+pub fn U256.to_hex(v: U256) -> str {
+    bytes_to_hex(v.to_be_bytes())
+}
