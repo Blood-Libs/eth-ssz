@@ -1,0 +1,26 @@
+# eth-ssz (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-dep Ethereum Consensus Simple Serialize (SSZ) wire codec & SHA-256 Merkleizer: streaming O(log N) stack MerkleHasher, precomputed ZERO_HASHES[0..63], Bitvector/Bitlist, @budget(max_heap_allocs: 0) & ssz_rs 0.9.0 parity
+
+- Version: v0.1.0
+- Package name: eth_ssz
+- Install: `blood pkg add github:Blood-Libs/eth-ssz@v0.1.0 --name eth_ssz`
+- License: Apache-2.0
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Data & Serialization
+- Repository: https://github.com/Blood-Libs/eth-ssz
+- Docs: https://blood-libs.github.io/eth-ssz/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 1.081 ms vs Rust 5.641 ms (5.22x Rust/Blood)
+- WASM32: Blood 5.077 ms vs Rust 10.69 ms
+- Native ELF: Blood 183.6 KiB vs Rust 349.3 KiB (-47%)
+- Peak RSS: Blood 1888 KiB vs Rust 2212 KiB (-15%)
+
+## Modules (5 source files, 5909 LOC, 64 pub fn)
+- `collections.blood` (601 LOC, 0 pub fn, 7 pub types)
+- `consensus.blood` (630 LOC, 0 pub fn, 16 pub types)
+- `merkle.blood` (1212 LOC, 38 pub fn, 3 pub types)
+- `types.blood` (666 LOC, 9 pub fn, 11 pub types)
+- `wire.blood` (875 LOC, 17 pub fn, 3 pub types)
